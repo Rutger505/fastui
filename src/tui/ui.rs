@@ -575,7 +575,7 @@ fn bar_title(app: &App) -> Line<'static> {
     match app.remote.label() {
         Some(on) => {
             spans.push(Span::styled(format!("⇄ on {on} "), Style::default().fg(Color::Black).bg(REMOTE)));
-            spans.push(Span::styled(" c devices · C local ", Style::default().fg(DIM).remove_modifier(Modifier::BOLD)));
+            spans.push(Span::styled(" c devices ", Style::default().fg(DIM).remove_modifier(Modifier::BOLD)));
         }
         None => {
             spans.push(Span::styled("on this computer ", Style::default().fg(DIM).remove_modifier(Modifier::BOLD)));
@@ -617,7 +617,6 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
                 (format!("Jam · {host}'s ({n} members)"), matches!(target, Target::Jam(_)), true)
             }
             PickerEntry::LeaveJam => ("Leave the Jam (this account leaves it)".to_string(), false, true),
-            PickerEntry::JoinJam => ("Join a Jam… (paste an invite link)".to_string(), false, true),
         };
         let selected = i == p.sel;
         let mut style = if enabled { Style::default() } else { Style::default().fg(FAINT) };
@@ -648,11 +647,7 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
     let rx = put_right(buf, area.right().saturating_sub(1), area.y, &right, Style::default().fg(FAINT));
     let w = rx.saturating_sub(area.x + 2);
     let pending = app.keymap.pending();
-    if app.input == Some(Input::JamInvite) {
-        // Above notices: the pasted link must stay visible while typing.
-        let text = format!("Jam invite link: {}█  (Enter join as a remote · Esc cancel)", app.invite_text);
-        put(buf, area.x + 1, area.y, &text, w, Style::default().fg(Color::Gray));
-    } else if let Some(n) = &app.notice {
+    if let Some(n) = &app.notice {
         put(buf, area.x + 1, area.y, &n.text, w, Style::default().fg(if n.error { ERROR } else { Color::Gray }));
     } else if !pending.is_empty() {
         put(buf, area.x + 1, area.y, &format!("{}…", format_keys(pending)), w, Style::default().fg(Color::Gray));
@@ -660,7 +655,6 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
         let hint = match mode {
             Input::Search => "typing: Enter search · Esc/↓ results · Ctrl+h/j/k/l move focus",
             Input::Filter => "filter: Enter keep · Esc clear",
-            Input::JamInvite => unreachable!("drawn above"),
         };
         put(buf, area.x + 1, area.y, hint, w, Style::default().fg(DIM));
     } else if let Some(e) = &app.connect_error {

@@ -65,8 +65,7 @@ while typing in the search box; Escape is never needed for that.
 - Playback: `Space` play/pause, `n` next, `p` previous, `<`/`,` and `>`/`.` seek 5 s,
   `+`/`=` and `-`/`_` volume, `s` shuffle, `r` repeat off/all/one
 - `a`: add the selected track to the queue; `d`: remove it (Queue tab)
-- `c`: what the playback keys control (local, the active Connect device, a Jam); `C`: back to
-  local; `J`: join a Jam (paste its invite link)
+- `c`: devices: move playback to another device or here, leave a Jam
 - `x`: like/unlike the playing track; `X`: the selected track
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
 - `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/`<C-c>`: quit
@@ -85,11 +84,13 @@ tracks and contexts) go to one target:
   from the core's track metadata). Commands are optimistic (undone when they fail) and sent in
   order by one worker. Volume moves the device's own volume. `P` on a context starts on a random
   track when the device shuffles and keeps its shuffle state (sent with the play).
-- **A Jam** (guest, control mode: the host's speaker plays): `J` + invite link
-  (open.spotify.com/spotify.link/`spotify:socialsession:`), or the account's current Jam in the
-  `c` picker. Commands are plain Connect commands to the host's device (like Fastify's CONTROL
-  mode; `jam_command` is only for listening here), volume included. Leave via the
-  picker (the account leaves). No hosting.
+- **A Jam** this account is a guest in: join it on the phone, fastui picks it up by itself (Jam
+  push, change of active device, at startup, else a check every ~50 s), pauses local playback and
+  all playback keys go to the Jam until the account leaves it (on the phone, or "Leave the Jam" in
+  the `c` picker). Phone on the host's speaker: plain Connect commands to the host's device (like
+  Fastify's CONTROL mode), volume included. Phone listening along: skips, seeks and queue edits are
+  relayed through the Jam (`jam_command`), play/pause and volume go to the phone. No joining or
+  hosting from fastui; a Jam this account hosts is controlled through the device that plays it.
 
 **Moving playback** (Connect transfer), in the `c` picker: Enter on a device moves what the bar
 shows there (track, position, hand-queued tracks, shuffle, repeat, play/pause) and the keys
@@ -97,14 +98,12 @@ follow; Enter on "This fastui" takes over from the device that plays. The device
 plays: only the keys move. The bar says `⇄ switching to <device>…` until the cluster names the new
 device (or fastui loaded the incoming state); playback keys wait meanwhile. Refused, device gone or
 not there within 8 s: the error is shown and the keys go back to what's really active. Not
-possible: out of somebody else's Jam, or to/from fastui with `[connect] enabled = false`. The order
+possible: while in somebody else's Jam, or to/from fastui with `[connect] enabled = false`. The order
 of a shuffled context isn't part of a transfer: the receiver shuffles again. From fastui/Fastify
 only the published 80 next tracks of a context come along (core: Rutger505/fastify#25).
 
 Indicator: the bar title says `⇄ on <device>` / `⇄ on Jam · <host> on <device>` while remote,
 `on this computer · <device> playing (c to control)` while local and another device plays.
-`C` switches the keys back to local; the device keeps playing and isn't re-attached
-until another device becomes active.
 
 ## Updates
 
@@ -154,7 +153,7 @@ Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `m
 Overrides (tests, a second account): `FASTUI_CONFIG_DIR`, `FASTUI_DATA_DIR`, `FASTUI_CACHE_DIR`,
 `FASTUI_STATE_DIR`. `FASTUI_NULL_SINK=1`: the TUI decodes without an audio device.
 `FASTUI_CONNECT_ONLY=<device id>`: remote commands and transfers only to/from that Connect device (also when
-it's a Jam's host device), no Jam joins (tests on a real account).
+it's a Jam's host device) (tests on a real account).
 
 ## Config
 

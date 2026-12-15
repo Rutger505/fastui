@@ -41,6 +41,12 @@ pub const ONLY_ENV: &str = "FASTUI_CONNECT_ONLY";
 pub const SWITCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// This fastui in transfer notices.
 const HERE: &str = "this fastui";
+/// Spotify can keep naming a Jam as current for a while after it ended for this account.
+const ENDED_JAM_TTL: Duration = Duration::from_secs(30);
+const JAM_READ_TIMEOUT: Duration = Duration::from_secs(20);
+/// Jam long-polls (~25 s each) without a push before the Jam is read anyway: a push can be missed
+/// (dealer reconnect, suspended laptop).
+const JAM_RECHECK_POLLS: u32 = 2;
 
 /// What the playback keys control.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +54,7 @@ pub enum Target {
     Local,
     /// Connect device id.
     Device(String),
-    /// Jam session id (guest, control mode).
+    /// Session id of the Jam this account is a guest in.
     Jam(String),
 }
 
@@ -56,6 +62,8 @@ pub enum Target {
 pub struct Outgoing {
     /// Connect device id the commands go to (a Jam's host device for a Jam).
     pub device: String,
+    /// Relay through this Jam session instead of commanding `device`.
+    pub jam: Option<String>,
     /// Sent in order; the first failure stops the rest.
     pub cmds: Vec<RemoteCommand>,
     pub label: String,
@@ -162,9 +170,10 @@ pub struct Remote {
     /// The user chose local while this device was active: don't auto-attach to it until
     /// another device (or none) is active.
     local_for: Option<String>,
-    /// The account's Jam (from jam_get), and whether the keys control it.
+    /// The account's Jam (from jam_get). As a guest the keys always control it.
     jam: Option<JamInfo>,
-    jam_attached: bool,
+    /// Jam that just ended for us, see [`ENDED_JAM_TTL`].
+    ended_jam: Option<(String, Instant)>,
     switch: Option<Switch>,
     switch_id: u64,
     meta: HashMap<String, Track>,
@@ -189,9 +198,7 @@ impl Remote {
     }
 
     pub fn target(&self) -> Target {
-        if self.jam_attached
-            && let Some(j) = &self.jam
-        {
+        if let Some(j) = self.guest_jam() {
             return Target::Jam(j.session_id.clone());
         }
         match &self.device {
@@ -204,13 +211,19 @@ impl Remote {
         self.target() != Target::Local
     }
 
-    /// The Connect device the keys' commands go to: the target device, or a Jam's host device.
+    /// The Connect device the keys' commands go to: the target device, or for a Jam its host
+    /// device (the account's own device when that one listens along).
     /// None: local, or a Jam without a known host device.
     pub fn control_device(&self) -> Option<String> {
         match self.target() {
             Target::Local => None,
             Target::Device(id) => Some(id),
-            Target::Jam(_) => self.jam.as_ref().map(|j| j.host_device_id.clone()).filter(|id| !id.is_empty()),
+            Target::Jam(_) => {
+                let j = self.guest_jam()?;
+                // Listening along: volume and pause are our own device's.
+                let own = if j.listening_here { self.active_elsewhere() } else { None };
+                own.or_else(|| Some(j.host_device_id.clone()).filter(|id| !id.is_empty()))
+            }
         }
     }
 
@@ -228,6 +241,10 @@ impl Remote {
 
     pub fn jam(&self) -> Option<&JamInfo> {
         self.jam.as_ref()
+    }
+
+    fn guest_jam(&self) -> Option<&JamInfo> {
+        self.jam.as_ref().filter(|j| !j.is_host)
     }
 
     pub fn device_name(&self, id: &str) -> String {
@@ -261,6 +278,10 @@ impl Remote {
         self.view = Some(s);
         let Some(sw) = &self.switch else {
             let moved = self.follow(local);
+            if let (Some(n), Some(_)) = (&moved, self.guest_jam()) {
+                debug!("in a Jam, its keys stay: {n}");
+                return None;
+            }
             if moved.is_some() {
                 // An error about the previous target (or a transfer that arrived late after all).
                 self.error = None;
@@ -324,10 +345,9 @@ impl Remote {
     }
 
     /// Keys back to local playback (the remote device keeps playing).
-    pub fn choose_local(&mut self) {
+    fn choose_local(&mut self) {
         self.local_for = self.active_device().map(str::to_owned);
         self.device = None;
-        self.jam_attached = false;
     }
 
     /// Move playback to `to` (None = this fastui). The source is what the bar shows: the
@@ -336,12 +356,15 @@ impl Remote {
         if let Some(to) = self.switching() {
             return Err(format!("still switching to {to}"));
         }
+        if let Some(j) = self.guest_jam() {
+            return Err(format!("in {}'s Jam: leave it first to move playback", j.host_name));
+        }
         let active = self.active_elsewhere();
         let has_track = self.view.as_ref().is_some_and(|s| s.track.is_some());
         let from = match to {
             None => {
-                if self.jam_attached() || active.is_none() || !has_track {
-                    debug!("pick {HERE}: nothing to move (active {active:?}, has track {has_track}, Jam {})", self.jam_attached());
+                if active.is_none() || !has_track {
+                    debug!("pick {HERE}: nothing to move (active {active:?}, has track {has_track})");
                     self.choose_local();
                     return Ok(Pick::Control);
                 }
@@ -351,7 +374,6 @@ impl Remote {
                 if active.as_deref() == Some(to) {
                     self.device = Some(to.to_owned());
                     self.local_for = None;
-                    self.jam_attached = false;
                     return Ok(Pick::Control);
                 }
                 let Some(d) = self.devices().iter().find(|d| d.id == to) else {
@@ -359,9 +381,6 @@ impl Remote {
                 };
                 if !d.can_play {
                     return Err(format!("{} can't play", d.name));
-                }
-                if self.jam_attached() {
-                    return Err("keys control a Jam: press C or leave it before moving playback".into());
                 }
                 if local.has_track && self.device.is_none() {
                     None
@@ -372,12 +391,6 @@ impl Remote {
                 }
             }
         };
-        if let (Some(from), Some(j)) = (&from, &self.jam)
-            && !j.is_host
-            && *from == j.host_device_id
-        {
-            return Err(format!("{} plays {}'s Jam: can't move it", self.device_name(from), j.host_name));
-        }
         if (from.is_none() || to.is_none()) && !local.listed {
             return Err(format!("{HERE} isn't a Connect device ([connect] enabled = false, or the player isn't running)"));
         }
@@ -449,33 +462,39 @@ impl Remote {
         Some(e)
     }
 
-    /// The account's Jam from jam_get (None: not in one). Returns a notice when the attached
-    /// Jam is gone.
-    pub fn set_jam(&mut self, jam: Option<JamInfo>) -> Option<String> {
-        let gone = self.jam_attached && jam.as_ref().is_none_or(|j| Some(&j.session_id) != self.jam.as_ref().map(|o| &o.session_id));
-        let host = self.jam.as_ref().map(|j| j.host_name.clone()).unwrap_or_default();
-        self.jam = jam;
-        if gone {
-            self.jam_attached = false;
-            return Some(format!("left {host}'s Jam: keys control {}", self.label().unwrap_or_else(|| "local playback".into())));
-        }
-        None
-    }
-
-    /// Keys control the account's Jam (as a guest).
-    pub fn attach_jam(&mut self) -> Result<(), String> {
-        match &self.jam {
-            None => Err("not in a Jam".into()),
-            Some(j) if j.is_host => Err("this account hosts the Jam: control its device instead".into()),
-            Some(_) => {
-                self.jam_attached = true;
-                Ok(())
+    /// The account's Jam from jam_get (None: not in one). Returns a notice when the keys move to
+    /// or from a Jam.
+    pub fn set_jam(&mut self, jam: Option<JamInfo>, now: Instant) -> Option<String> {
+        let jam = match (&self.ended_jam, jam) {
+            (Some((id, at)), Some(j)) if *id == j.session_id && now.duration_since(*at) < ENDED_JAM_TTL => {
+                debug!("Jam {id} ended, ignoring a read that still has it");
+                None
             }
+            (_, jam) => {
+                self.ended_jam = None;
+                jam
+            }
+        };
+        let was = self.guest_jam().map(|j| (j.session_id.clone(), j.host_name.clone()));
+        self.jam = jam;
+        let is = self.guest_jam().map(|j| j.session_id.clone());
+        if was.as_ref().map(|(id, _)| id) == is.as_ref() {
+            return None;
+        }
+        self.error = None;
+        let on = self.label().unwrap_or_else(|| "local playback".into());
+        match (was, is) {
+            (Some((_, host)), None) => Some(format!("left {host}'s Jam: keys control {on}")),
+            _ => Some(format!("in a Jam: keys control {on}")),
         }
     }
 
-    pub fn jam_attached(&self) -> bool {
-        self.jam_attached && self.jam.is_some()
+    /// The Jam ended for this account (left, kicked, deleted).
+    pub fn end_jam(&mut self, now: Instant) -> Option<String> {
+        let ended = self.jam.as_ref().map(|j| (j.session_id.clone(), now)).or_else(|| self.ended_jam.take());
+        let notice = self.set_jam(None, now);
+        self.ended_jam = ended;
+        notice
     }
 
     pub fn position(&self, now: u64) -> u64 {
@@ -562,19 +581,22 @@ impl Remote {
         if let Some(to) = self.switching() {
             return Err(format!("switching to {to}, one moment"));
         }
-        let (device, to) = match self.target() {
+        let (device, jam, to) = match self.target() {
             Target::Local => return Err("keys control local playback".into()),
             Target::Device(id) => {
                 let to = self.device_name(&id);
-                (id, to)
+                (id, None, to)
             }
             Target::Jam(s) => {
                 let to = self.label().unwrap_or_else(|| "Jam".into());
+                let listening = self.guest_jam().is_some_and(|j| j.listening_here);
+                // Skipping on the listening device itself would pull it out of sync with the Jam.
+                let relayed = listening && !matches!(a, Action::PlayPause | Action::VolumeBy(_));
                 let Some(id) = self.control_device() else {
                     warn!("Jam {s}: host device unknown, command refused");
                     return Err(format!("{to}: the host's device is unknown (nothing playing in the Jam?)"));
                 };
-                (id, to)
+                (id, relayed.then_some(s), to)
             }
         };
         if let Some(only) = &self.only
@@ -714,7 +736,7 @@ impl Remote {
         for t in meta_add {
             self.meta.insert(t.id.clone(), t);
         }
-        Ok(Outgoing { device, cmds, label, to })
+        Ok(Outgoing { device, jam, cmds, label, to })
     }
 }
 
@@ -728,7 +750,8 @@ pub enum RemoteMsg {
     /// jam_get result; `cause` names what triggered the read (logs).
     Jam { cause: String, result: Result<Option<JamInfo>, String> },
     JamPush { reason: String },
-    Joined(Result<JamInfo, String>),
+    /// Time to read the Jam without a push.
+    JamCheck { cause: &'static str },
     Left { result: Result<(), String> },
 }
 
@@ -783,22 +806,36 @@ pub fn spawn_watch(core: Arc<FastifyCore>, sink: Sink) {
     });
 }
 
-/// Jam pushes (session updates, kicks, ends); the TUI re-reads the Jam on each.
+/// Jam pushes (joins on another device, session updates, kicks, ends) and periodic checks; the TUI
+/// re-reads the Jam on each.
 pub fn spawn_jam_watch(core: Arc<FastifyCore>, sink: Sink) {
     tokio::spawn(async move {
-        let (mut version, mut failures) = (0u64, 0u32);
+        let (mut version, mut failures, mut idle) = (0u64, 0u32, 0u32);
+        let mut check = Some("startup");
         loop {
+            if let Some(cause) = check.take()
+                && !sink(RemoteMsg::JamCheck { cause })
+            {
+                break;
+            }
             match core.clone().jam_watch(version).await {
                 Ok(e) => {
+                    if failures > 0 {
+                        info!("jam watch works again");
+                        check = Some("watch recovered");
+                    }
                     failures = 0;
-                    if e.version == version {
+                    if e.version == version || (version == 0 && e.reason.is_empty()) {
+                        version = e.version;
+                        idle += 1;
+                        if idle >= JAM_RECHECK_POLLS {
+                            idle = 0;
+                            check = Some("periodic");
+                        }
                         continue;
                     }
-                    let first = version == 0;
                     version = e.version;
-                    if first && e.reason.is_empty() {
-                        continue;
-                    }
+                    idle = 0;
                     info!("jam push {}", e.reason);
                     if !sink(RemoteMsg::JamPush { reason: e.reason }) {
                         break;
@@ -853,7 +890,7 @@ impl Commander {
     }
 
     pub fn send(&self, out: Outgoing) {
-        info!("remote {} on {} (key)", out.label, out.to);
+        info!("remote {} on {} (key, {})", out.label, out.to, if out.jam.is_some() { "through the Jam" } else { "to the device" });
         self.push(Job::Command(out));
     }
 
@@ -873,7 +910,11 @@ async fn run_command(core: &Arc<FastifyCore>, out: Outgoing) -> RemoteMsg {
     let t = Instant::now();
     let mut result = Ok(());
     for cmd in out.cmds {
-        if let Err(e) = core.clone().connect_command(out.device.clone(), cmd).await {
+        let sent = match &out.jam {
+            Some(session) => core.clone().jam_command(session.clone(), cmd).await,
+            None => core.clone().connect_command(out.device.clone(), cmd).await,
+        };
+        if let Err(e) = sent {
             result = Err(format!("{e:#}"));
             break;
         }
@@ -917,26 +958,11 @@ pub fn fetch_meta(sp: Arc<Spotify>, sink: Sink, ids: Vec<String>) {
 pub fn jam_get(core: Arc<FastifyCore>, sink: Sink, cause: &str) {
     let cause = cause.to_owned();
     tokio::spawn(async move {
-        let result = core.jam_get().await.map_err(|e| format!("{e:#}"));
+        let result = match tokio::time::timeout(JAM_READ_TIMEOUT, core.jam_get()).await {
+            Ok(r) => r.map_err(|e| format!("{e:#}")),
+            Err(_) => Err(format!("no answer within {} s", JAM_READ_TIMEOUT.as_secs())),
+        };
         sink(RemoteMsg::Jam { cause, result });
-    });
-}
-
-/// Join as a guest that controls the host's speaker (never listens here: fastui isn't a
-/// Connect player).
-pub fn jam_join(core: Arc<FastifyCore>, sink: Sink, invite: String) {
-    tokio::spawn(async move {
-        let kind = invite_kind(&invite);
-        info!("joining a Jam ({kind}, control mode)");
-        let result = async {
-            let invite = match extract_invite(&invite) {
-                Invite::Direct(s) => s,
-                Invite::Short(url) => resolve_short_link(&url).await?,
-            };
-            core.jam_join(invite, false).await.map_err(|e| format!("{e:#}"))
-        }
-        .await;
-        sink(RemoteMsg::Joined(result));
     });
 }
 
@@ -946,62 +972,6 @@ pub fn jam_leave(core: Arc<FastifyCore>, sink: Sink, session_id: String) {
         let result = core.jam_leave(session_id).await.map_err(|e| format!("{e:#}"));
         sink(RemoteMsg::Left { result });
     });
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Invite {
-    /// open.spotify.com link, spotify:socialsession: uri or a bare token: the core parses it.
-    Direct(String),
-    /// spotify.link short link: resolved over HTTP first.
-    Short(String),
-}
-
-/// The invite in pasted text (a shared message can wrap the link in a sentence).
-pub fn extract_invite(text: &str) -> Invite {
-    let words = || text.split_whitespace();
-    if let Some(w) = words().find(|w| w.starts_with("https://spotify.link/") || w.starts_with("https://spotify.app.link/")) {
-        return Invite::Short(w.to_owned());
-    }
-    if let Some(w) = words().find(|w| w.starts_with("https://open.spotify.com/") && w.contains("socialsession/")) {
-        return Invite::Direct(w.to_owned());
-    }
-    if let Some(w) = words().find(|w| w.starts_with("spotify:socialsession:")) {
-        return Invite::Direct(w.to_owned());
-    }
-    Invite::Direct(text.trim().to_owned())
-}
-
-/// Invite form for logs, never the token.
-pub fn invite_kind(text: &str) -> &'static str {
-    match extract_invite(text) {
-        Invite::Short(_) => "short link",
-        Invite::Direct(s) if s.starts_with("https://open.spotify.com/") => "open.spotify.com link",
-        Invite::Direct(s) if s.starts_with("spotify:socialsession:") => "spotify: uri",
-        Invite::Direct(_) => "other text",
-    }
-}
-
-/// `socialsession/<token>` in a URL or page body.
-pub fn token_after_socialsession(s: &str) -> Option<String> {
-    let (_, tail) = s.split_once("socialsession/")?;
-    let token: String = tail.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-    (!token.is_empty()).then_some(token)
-}
-
-/// spotify.link redirects (sometimes in script) to open.spotify.com/socialsession/<token>.
-async fn resolve_short_link(url: &str) -> Result<String, String> {
-    let resp = reqwest::get(url).await.map_err(|e| format!("resolving the short link: {e}"))?;
-    let landed = resp.url().to_string();
-    let token = match token_after_socialsession(&landed) {
-        Some(t) => t,
-        None => {
-            let status = resp.status();
-            let body = resp.text().await.map_err(|e| format!("reading the short link page: {e}"))?;
-            token_after_socialsession(&body).ok_or_else(|| format!("{status}: link is not a Spotify Jam invite"))?
-        }
-    };
-    debug!("short link resolved to a socialsession token");
-    Ok(format!("https://open.spotify.com/socialsession/{token}"))
 }
 
 #[cfg(test)]
@@ -1197,7 +1167,7 @@ mod tests {
 
         // Someone else's Jam plays on "pc".
         r.on_state(state(3, Some("pc"), true), IDLE);
-        r.set_jam(Some(jam(false)));
+        r.set_jam(Some(jam(false)), now);
         assert!(r.transfer(None, IDLE, now).unwrap_err().contains("Jam"));
 
         // Test override: both ends must be allowed.
@@ -1358,39 +1328,72 @@ mod tests {
 
     #[test]
     fn jam_routes_commands_to_the_host_device() {
+        let now = Instant::now();
         let mut r = Remote::new(None);
         r.on_state(state(1, Some("phone"), true), LOCAL_PLAYING);
-        assert!(r.attach_jam().is_err(), "no Jam known yet");
-        r.set_jam(Some(jam(true)));
-        assert!(r.attach_jam().is_err(), "hosting: control the device instead");
-        r.set_jam(Some(jam(false)));
-        r.attach_jam().unwrap();
+        assert_eq!(r.set_jam(Some(jam(true)), now), None);
+        assert_eq!(r.target(), Target::Local, "hosting: the keys follow the device instead");
+        r.set_jam(None, now);
+        let msg = r.set_jam(Some(jam(false)), now).unwrap();
+        assert!(msg.contains("keys control Jam · Sam on Kitchen"), "{msg}");
+        assert_eq!(r.set_jam(Some(jam(false)), now), None, "a re-read is no news");
         assert_eq!(r.target(), Target::Jam("s1".into()));
         assert_eq!(r.label().as_deref(), Some("Jam · Sam on Kitchen"));
         // Plain Connect commands to the host's device, not jam_command.
         assert_eq!(r.control_device().as_deref(), Some("pc"));
         let out = r.command(Action::Queue(track("x")), 0).unwrap();
-        assert_eq!(out.device, "pc");
+        assert_eq!((out.device.as_str(), &out.jam), ("pc", &None));
         assert_eq!(out.to, "Jam · Sam on Kitchen");
         let out = r.command(Action::VolumeBy(5), 0).unwrap();
         assert_eq!(out.device, "pc");
         assert!(matches!(out.cmds[..], [RemoteCommand::Volume { volume: 36_044 }]), "{:?}", out.cmds);
         // No host device known: refused, no optimistic change.
-        r.set_jam(Some(JamInfo { host_device_id: String::new(), ..jam(false) }));
+        r.set_jam(Some(JamInfo { host_device_id: String::new(), ..jam(false) }), now);
         assert_eq!(r.control_device(), None);
         assert!(r.command(Action::Next, 0).unwrap_err().contains("host's device is unknown"));
         assert_eq!(r.current_track().unwrap().id, "cur", "refused: no optimistic next");
-        r.set_jam(Some(jam(false)));
         // The Jam ends: back to the device/local.
-        let msg = r.set_jam(None).unwrap();
+        let msg = r.set_jam(None, now).unwrap();
         assert!(msg.contains("Sam"), "{msg}");
         assert_eq!(r.target(), Target::Local);
-        // Choosing local leaves the Jam attached state too.
-        r.set_jam(Some(jam(false)));
-        r.attach_jam().unwrap();
-        r.choose_local();
-        assert_eq!(r.target(), Target::Local);
-        assert!(r.jam().is_some());
+    }
+
+    #[test]
+    fn listening_along_relays_through_the_jam() {
+        let mut r = Remote::new(None);
+        r.on_state(state(1, Some("phone"), true), IDLE);
+        r.set_jam(Some(JamInfo { listening_here: true, ..jam(false) }), Instant::now());
+        for a in [Action::Next, Action::SeekBy(5000), Action::Queue(track("x")), Action::Remove(0)] {
+            assert_eq!(r.command(a, 0).unwrap().jam.as_deref(), Some("s1"));
+        }
+        // Not Jam commands: the phone's own.
+        for a in [Action::VolumeBy(5), Action::PlayPause] {
+            let out = r.command(a, 0).unwrap();
+            assert_eq!((out.device.as_str(), out.jam), ("phone", None));
+        }
+    }
+
+    #[test]
+    fn jam_keeps_the_keys_until_left() {
+        let now = Instant::now();
+        let mut r = Remote::new(None);
+        r.set_jam(Some(jam(false)), now);
+        assert_eq!(r.on_state(state(1, Some("phone"), true), IDLE), None);
+        assert_eq!(r.target(), Target::Jam("s1".into()));
+        for to in [None, Some("phone"), Some("pc")] {
+            assert!(r.transfer(to, LOCAL_PLAYING, now).unwrap_err().contains("leave it first"));
+        }
+        assert!(r.end_jam(now).unwrap().contains("keys control Pixel 9"));
+        assert_eq!(r.end_jam(now), None);
+        assert_eq!(r.set_jam(Some(jam(false)), now + Duration::from_secs(5)), None, "stale read");
+        assert_eq!(r.target(), Target::Device("phone".into()));
+        // Joined again: a read without it in between, or long enough after.
+        let mut again = Remote::new(None);
+        again.set_jam(Some(jam(false)), now);
+        again.end_jam(now);
+        again.set_jam(None, now);
+        assert!(again.set_jam(Some(jam(false)), now).is_some());
+        assert!(r.set_jam(Some(jam(false)), now + ENDED_JAM_TTL).is_some());
     }
 
     #[test]
@@ -1402,10 +1405,9 @@ mod tests {
         r.on_state(state(2, Some("pc"), true), IDLE);
         assert!(r.command(Action::Next, 0).is_ok());
         // A Jam: the guard applies to the host's device.
-        r.set_jam(Some(jam(false)));
-        r.attach_jam().unwrap();
+        r.set_jam(Some(jam(false)), Instant::now());
         assert_eq!(r.command(Action::Next, 0).unwrap().device, "pc");
-        r.set_jam(Some(JamInfo { host_device_id: "phone".into(), ..jam(false) }));
+        r.set_jam(Some(JamInfo { host_device_id: "phone".into(), ..jam(false) }), Instant::now());
         assert!(r.command(Action::Next, 0).unwrap_err().contains(ONLY_ENV));
     }
 
@@ -1420,17 +1422,5 @@ mod tests {
         r.meta_loaded(&ids, vec![track("cur")]);
         assert_eq!(r.current_track().unwrap().title, "T cur");
         assert_eq!(r.missing_meta().len(), 5, "not returned: asked again");
-    }
-
-    #[test]
-    fn invites() {
-        assert_eq!(extract_invite("Join my Jam! https://spotify.link/AbC123 now"), Invite::Short("https://spotify.link/AbC123".into()));
-        assert_eq!(extract_invite(" https://open.spotify.com/socialsession/tok_1?si=x "), Invite::Direct("https://open.spotify.com/socialsession/tok_1?si=x".into()));
-        assert_eq!(extract_invite("spotify:socialsession:abc"), Invite::Direct("spotify:socialsession:abc".into()));
-        assert_eq!(extract_invite(" abc "), Invite::Direct("abc".into()));
-        assert_eq!(invite_kind("https://spotify.app.link/x"), "short link");
-        assert_eq!(token_after_socialsession("https://open.spotify.com/socialsession/a-b_9?x=1").as_deref(), Some("a-b_9"));
-        assert_eq!(token_after_socialsession("<a href=\"spotify://socialsession/Zz\">").as_deref(), Some("Zz"));
-        assert!(token_after_socialsession("https://open.spotify.com/").is_none());
     }
 }

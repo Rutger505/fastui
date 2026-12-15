@@ -85,7 +85,6 @@ pub enum PickerEntry {
     Device { id: String, name: String, kind: String, active: bool, can_play: bool },
     Jam,
     LeaveJam,
-    JoinJam,
 }
 
 impl PickerEntry {
@@ -108,7 +107,6 @@ pub enum LyricsState {
 pub enum Input {
     Search,
     Filter,
-    JamInvite,
 }
 
 pub struct Notice {
@@ -154,7 +152,10 @@ pub struct App {
     pub remote: Remote,
     pub(crate) commander: Option<Commander>,
     pub picker: Option<Picker>,
-    pub invite_text: String,
+    /// One jam_get at a time; a cause that came up meanwhile reads again after it.
+    jam_reading: bool,
+    jam_reread: Option<String>,
+    jam_read_failed: bool,
     memory: SelectionMemory,
     pub quit: bool,
     pub dirty: bool,
@@ -201,7 +202,9 @@ impl App {
             remote: Remote::from_env(),
             commander: None,
             picker: None,
-            invite_text: String::new(),
+            jam_reading: false,
+            jam_reread: None,
+            jam_read_failed: false,
             memory: SelectionMemory::new(),
             quit: false,
             dirty: true,
@@ -852,7 +855,6 @@ impl App {
         }
         let text = match mode {
             Input::Search => &mut self.search_text,
-            Input::JamInvite => &mut self.invite_text,
             Input::Filter => self.stack.last_mut().expect("stack").filter.get_or_insert_with(String::new),
         };
         let mut changed = false;
@@ -866,9 +868,6 @@ impl App {
                 if mode == Input::Search {
                     self.search_due = None;
                     self.run_search(true);
-                }
-                if mode == Input::JamInvite {
-                    self.join_jam();
                 }
                 return;
             }
@@ -906,7 +905,6 @@ impl App {
                     self.search_due = (n >= 2).then(|| Instant::now() + SEARCH_DEBOUNCE);
                 }
                 Input::Filter => self.top_mut().refilter(),
-                Input::JamInvite => {}
             }
         }
     }
@@ -919,8 +917,6 @@ impl App {
             p.refilter();
         } else if mode == Input::Filter && self.top().filter.as_deref() == Some("") {
             self.top_mut().filter = None;
-        } else if mode == Input::JamInvite && cancel {
-            self.invite_text.clear();
         }
         self.dirty = true;
     }
@@ -967,8 +963,6 @@ impl App {
             AddToQueue => self.add_selected_to_queue(),
             RemoveFromQueue => self.remove_selected_from_queue(),
             Devices => self.open_picker(),
-            ControlLocal => self.control_local_target(),
-            JoinJam => self.start_jam_input(),
             Like => match self.current_track() {
                 Some(t) => self.toggle_like(t),
                 None => self.notify("nothing playing".into(), false),
@@ -1266,24 +1260,6 @@ impl App {
         }
     }
 
-    /// `C`: keys back to local playback.
-    fn control_local_target(&mut self) {
-        if let Some(to) = self.remote.switching() {
-            let n = format!("switching to {to}, one moment");
-            self.notify(n, false);
-            return;
-        }
-        match self.remote.label() {
-            Some(was) => {
-                self.remote.choose_local();
-                info!("keys control local playback (was {was})");
-                self.notify(format!("keys control local playback ({was} keeps playing)"), false);
-            }
-            None => self.notify("keys already control local playback".into(), false),
-        }
-        self.refresh_queue_page();
-    }
-
     /// The playlist/album/artist the target plays from.
     fn playing_context(&self) -> Option<ContextInfo> {
         if !self.remote.is_remote() {
@@ -1354,6 +1330,7 @@ impl App {
             RemoteMsg::State(s) => {
                 let before = self.remote.target();
                 let switching = self.remote.switching().is_some();
+                let active = self.remote.active_device().map(str::to_owned);
                 if let Some(n) = self.remote.on_state(*s, self.local_play()) {
                     info!("{n}");
                     self.notify(n, false);
@@ -1361,8 +1338,11 @@ impl App {
                 if self.remote.target() != before {
                     debug!("control target {before:?} -> {:?}", self.remote.target());
                 }
+                if self.remote.active_device() != active.as_deref() {
+                    self.read_jam("active device changed");
+                }
                 if switching && self.remote.switching().is_none() && self.remote.is_remote() {
-                    self.pause_transferred();
+                    self.pause_local("transferred away");
                 }
                 let ids = self.remote.missing_meta();
                 if !ids.is_empty() {
@@ -1395,57 +1375,54 @@ impl App {
                 self.refresh_queue_page();
             }
             RemoteMsg::Jam { cause, result } => {
+                self.jam_reading = false;
                 if let Some(p) = &mut self.picker {
-                    p.jam_status = Some(match &result {
-                        Ok(None) => "not in a Jam".into(),
-                        Ok(Some(_)) => String::new(),
-                        Err(e) => format!("Jam: {e}"),
-                    })
-                    .filter(|s| !s.is_empty());
+                    p.jam_status = match &result {
+                        Ok(None) => Some("not in a Jam (join one on your phone)".into()),
+                        Ok(Some(_)) => None,
+                        Err(e) => Some(format!("Jam: {e}")),
+                    };
                 }
                 match result {
                     Ok(j) => {
-                        debug!("jam read ({cause}): {}", j.as_ref().map_or("not in a Jam".to_string(), |j| format!("{} ({} members, host {})", j.session_id, j.members.len(), j.host_name)));
-                        if let Some(n) = self.remote.set_jam(j) {
-                            info!("{n}");
-                            self.notify(n, false);
-                        }
+                        self.jam_read_failed = false;
+                        debug!(
+                            "jam read ({cause}): {}",
+                            j.as_ref().map_or("not in a Jam".to_string(), |j| format!(
+                                "{} ({} members, {}, host {}, {})",
+                                j.session_id,
+                                j.members.len(),
+                                if j.is_host { "hosting" } else { "guest" },
+                                j.host_name,
+                                if j.listening_here { "listening along" } else { "on the host's speaker" }
+                            ))
+                        );
+                        let notice = self.remote.set_jam(j, Instant::now());
+                        self.jam_changed(notice, &cause);
                     }
-                    Err(e) => warn!("reading the Jam ({cause}) failed: {e}"),
+                    Err(e) if self.jam_read_failed => debug!("reading the Jam ({cause}) failed again: {e}"),
+                    Err(e) => {
+                        self.jam_read_failed = true;
+                        warn!("reading the Jam ({cause}) failed: {e}");
+                    }
+                }
+                if let Some(cause) = self.jam_reread.take() {
+                    self.read_jam(&cause);
                 }
                 self.refresh_queue_page();
             }
             RemoteMsg::JamPush { reason } => {
-                if matches!(reason.as_str(), "YOU_WERE_KICKED" | "SESSION_DELETED")
-                    && let Some(n) = self.remote.set_jam(None)
-                {
-                    info!("{n} (push {reason})");
-                    self.notify(n, false);
+                if matches!(reason.as_str(), "YOU_WERE_KICKED" | "SESSION_DELETED") {
+                    let notice = self.remote.end_jam(Instant::now());
+                    self.jam_changed(notice, &reason);
+                    self.refresh_queue_page();
                 }
-                if self.remote.jam().is_some() || self.picker.is_some() {
-                    remote::jam_get(self.sp.core().clone(), self.remote_sink(), &format!("push {reason}"));
-                }
+                self.read_jam(&format!("push {reason}"));
             }
-            RemoteMsg::Joined(Ok(j)) => {
-                info!("joined {}'s Jam {} as a remote ({} members)", j.host_name, j.session_id, j.members.len());
-                self.remote.set_jam(Some(j));
-                match self.remote.attach_jam() {
-                    Ok(()) => {
-                        let label = self.remote.label().unwrap_or_default();
-                        self.notify(format!("joined: keys control {label}"), false);
-                    }
-                    Err(e) => self.notify(format!("joined, but {e}"), true),
-                }
-                self.refresh_queue_page();
-            }
-            RemoteMsg::Joined(Err(e)) => {
-                warn!("joining the Jam failed: {e}");
-                self.notify(format!("joining the Jam failed: {e}"), true);
-            }
+            RemoteMsg::JamCheck { cause } => self.read_jam(cause),
             RemoteMsg::Left { result: Ok(()) } => {
-                let n = self.remote.set_jam(None).unwrap_or_else(|| "left the Jam".into());
-                info!("{n}");
-                self.notify(n, false);
+                let notice = self.remote.end_jam(Instant::now()).or_else(|| Some("left the Jam".into()));
+                self.jam_changed(notice, "left here");
                 self.refresh_queue_page();
             }
             RemoteMsg::Left { result: Err(e) } => {
@@ -1455,19 +1432,38 @@ impl App {
         }
     }
 
+    fn read_jam(&mut self, cause: &str) {
+        if self.jam_reading {
+            self.jam_reread = Some(cause.to_owned());
+            return;
+        }
+        self.jam_reading = true;
+        remote::jam_get(self.sp.core().clone(), self.remote_sink(), cause);
+    }
+
+    /// The keys moved to or from a Jam (no notice: nothing changed).
+    fn jam_changed(&mut self, notice: Option<String>, cause: &str) {
+        let Some(n) = notice else { return };
+        info!("{n} ({cause})");
+        self.notify(n, false);
+        if matches!(self.remote.target(), Target::Jam(_)) {
+            self.pause_local("in a Jam");
+        }
+    }
+
     fn transfer_failed(&mut self, e: String) {
         warn!("{e}");
         self.notify(e, true);
         self.refresh_queue_page();
     }
 
-    /// Playback moved to another device. The core's `Deactivated` normally pauses local
+    /// Playback moved to another device or a Jam. The core's `Deactivated` normally pauses local
     /// playback, but it comes over another channel and not while our activation is unconfirmed.
-    fn pause_transferred(&mut self) {
+    fn pause_local(&mut self, why: &'static str) {
         if let Some(ctl) = &self.ctl
             && matches!(self.status.state, PlayState::Playing | PlayState::Loading)
         {
-            ctl.player().pause("transferred away");
+            ctl.player().pause(why);
         }
     }
 
@@ -1487,7 +1483,6 @@ impl App {
             v.push(PickerEntry::Jam);
             v.push(PickerEntry::LeaveJam);
         }
-        v.push(PickerEntry::JoinJam);
         v
     }
 
@@ -1504,7 +1499,7 @@ impl App {
     fn open_picker(&mut self) {
         let sel = self.target_row();
         self.picker = Some(Picker { sel, jam_status: Some("checking for a Jam…".into()) });
-        remote::jam_get(self.sp.core().clone(), self.remote_sink(), "device picker");
+        self.read_jam("device picker");
     }
 
     fn picker_key(&mut self, ch: Chord) {
@@ -1530,25 +1525,16 @@ impl App {
         match e {
             PickerEntry::Local => self.move_playback(None),
             PickerEntry::Device { id, .. } => self.move_playback(Some(&id)),
-            PickerEntry::Jam => match self.remote.attach_jam() {
-                Ok(()) => {
-                    self.picker = None;
-                    let label = self.remote.label().unwrap_or_default();
-                    info!("keys control {label} (picked)");
-                    self.notify(format!("keys control {label}"), false);
-                }
-                Err(e) => self.notify(e, false),
-            },
+            PickerEntry::Jam if self.remote.jam().is_some_and(|j| j.is_host) => {
+                self.notify("this account hosts the Jam: pick the device that plays it".into(), false);
+            }
+            PickerEntry::Jam => self.picker = None,
             PickerEntry::LeaveJam => {
                 self.picker = None;
                 if let Some(id) = self.remote.jam().map(|j| j.session_id.clone()) {
                     self.notify("leaving the Jam…".into(), false);
                     remote::jam_leave(self.sp.core().clone(), self.remote_sink(), id);
                 }
-            }
-            PickerEntry::JoinJam => {
-                self.picker = None;
-                self.start_jam_input();
             }
         }
         self.refresh_queue_page();
@@ -1580,27 +1566,6 @@ impl App {
                 self.notify(e, true);
             }
         }
-    }
-
-    fn start_jam_input(&mut self) {
-        self.picker = None;
-        self.input = Some(Input::JamInvite);
-        self.invite_text.clear();
-    }
-
-    fn join_jam(&mut self) {
-        let invite = std::mem::take(&mut self.invite_text);
-        if invite.trim().is_empty() {
-            self.notify("no invite link given".into(), false);
-            return;
-        }
-        if std::env::var(remote::ONLY_ENV).is_ok_and(|v| !v.trim().is_empty()) {
-            warn!("{}: not joining a Jam", remote::ONLY_ENV);
-            self.notify(format!("{} is set: no Jam joins", remote::ONLY_ENV), true);
-            return;
-        }
-        self.notify("joining the Jam…".into(), false);
-        remote::jam_join(self.sp.core().clone(), self.remote_sink(), invite);
     }
 
     /// P: a track plays like Enter; a playlist/album/artist plays from its first track (a random
