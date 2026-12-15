@@ -21,6 +21,7 @@ use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
 use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
+use crate::resume::{self, SavedQueue};
 use crate::spotify::Spotify;
 
 /// Network refresh of a page at most this often (R forces it).
@@ -120,6 +121,8 @@ pub struct App {
     pub ctl: Option<Controller>,
     /// Spotify Connect receiver (None: disabled or no player).
     pub connect: Option<connect::Receiver>,
+    /// Writes the local queue for the next start (None: no player, or tests).
+    pub saver: Option<resume::Saver>,
     tx: mpsc::UnboundedSender<Msg>,
     pub keymap: Keymap,
     pub focus: Pane,
@@ -174,6 +177,7 @@ impl App {
             sp,
             ctl: None,
             connect: None,
+            saver: None,
             tx,
             keymap,
             focus: Pane::Main,
@@ -440,6 +444,40 @@ impl App {
         }
         self.refresh_queue_page();
         self.dirty = true;
+    }
+
+    // --- resume (last queue across restarts) ---
+
+    /// Startup: the saved queue back, its track paused at the saved position. Shown as paused
+    /// right away (the engine reports loading → paused once the track is open).
+    pub fn restore_queue(&mut self, saved: SavedQueue) {
+        let Some(ctl) = &mut self.ctl else {
+            debug!("resume: no player, saved queue not restored");
+            return;
+        };
+        let Some(t) = saved.queue.current().cloned() else { return };
+        let pos = if t.duration_ms > 0 { saved.position_ms.min(t.duration_ms) } else { saved.position_ms };
+        ctl.restore(saved.queue, pos);
+        self.status = Status { state: PlayState::Paused, track_id: Some(t.id), position_ms: pos, duration_ms: t.duration_ms, gain_db: None };
+        self.status_at = Instant::now();
+        if let Some(s) = &mut self.saver {
+            s.restored(pos, self.status_at);
+        }
+        self.refresh_queue_page();
+        self.dirty = true;
+    }
+
+    /// After every event-loop turn (`force`: on quit): write the local queue when due.
+    pub fn save_queue(&mut self, force: bool) {
+        let live = self.local_position_ms();
+        let (Some(ctl), Some(saver)) = (&mut self.ctl, &mut self.saver) else { return };
+        let pos = ctl.resume_position(&self.status, live);
+        let dirty = ctl.take_dirty();
+        let now = Instant::now();
+        let why = if force { Some("quit") } else { saver.due(dirty, &self.status.state, pos, now) };
+        if let Some(why) = why {
+            saver.write(ctl.persist(), &self.status.state, pos, now, why);
+        }
     }
 
     /// Publish the player state to Spotify Connect when it changed (after every event).

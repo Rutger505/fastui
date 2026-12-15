@@ -4,6 +4,8 @@
 //! - Every track start: history entry, preload of the next track (gapless), prefetch of the
 //!   next [`PREFETCH_AHEAD`] into the audio cache, autoplay check.
 //! - End of track: the queue advances (repeat honoured); a gapless take-over only moves the queue.
+//! - A track started paused (restored queue, paused Connect load) that fails to load stays
+//!   current and stopped: never surprise audio; play retries it at the same position.
 
 use std::sync::Arc;
 
@@ -12,12 +14,21 @@ use tracing::{debug, info, warn};
 
 use crate::history::ShuffleStore;
 use crate::models::{ContextInfo, Track};
-use crate::player::{PlayRequest, Player, PlayerEvent, Prefetcher};
+use crate::player::{PlayRequest, PlayState, Player, PlayerEvent, Prefetcher, Status};
 use crate::queue::{Advance, Queue, Repeat, Upcoming};
+use crate::resume::Persist;
 use crate::spotify::Spotify;
 
 /// Tracks downloaded ahead into the audio cache (Fastify: 3).
 pub const PREFETCH_AHEAD: usize = 3;
+
+/// The last track start asked of the player.
+struct Start {
+    track_id: String,
+    ms: u64,
+    /// Started paused and hasn't played since.
+    paused: bool,
+}
 
 enum Internal {
     Autoplay { key: String, result: anyhow::Result<Vec<Track>> },
@@ -40,6 +51,11 @@ pub struct Controller {
     stopped: bool,
     /// Consecutive track failures; stop skipping after [`MAX_ERRORS_IN_ROW`] (network down).
     errors_in_row: u32,
+    start: Option<Start>,
+    /// A paused start of the current track failed at this position: play retries it there.
+    failed_start_ms: Option<u64>,
+    /// Queue or current track changed since the last [`Self::take_dirty`] (resume saves).
+    dirty: bool,
 }
 
 const MAX_ERRORS_IN_ROW: u32 = 3;
@@ -66,6 +82,78 @@ impl Controller {
             queue_ended: false,
             stopped: false,
             errors_in_row: 0,
+            start: None,
+            failed_start_ms: None,
+            dirty: false,
+        }
+    }
+
+    /// Put back a saved queue (startup): its current track paused at `position_ms`, nothing
+    /// recorded to history again (it was when it first played). Uids stay as saved.
+    pub fn restore(&mut self, queue: Queue, position_ms: u64) {
+        let Some(t) = queue.current().cloned() else {
+            debug!("restore: saved queue has no current track");
+            return;
+        };
+        info!(
+            "restore {} ({}) at {position_ms} ms, paused: context {}, {} upcoming, {} queued, shuffle {}, repeat {:?}",
+            t.id,
+            t.title,
+            queue.context().map(|c| c.context.key()).unwrap_or_else(|| "-".into()),
+            queue.upcoming_len(),
+            queue.user_queue().count(),
+            queue.shuffle(),
+            queue.repeat()
+        );
+        self.queue = queue;
+        self.autoplay_in_flight = None;
+        self.start_at("restore", position_ms, true, false);
+        // That's the state on disk already.
+        self.dirty = false;
+    }
+
+    /// The current track was asked to start paused and hasn't played yet (restored queue,
+    /// paused Connect load): loading it isn't playing.
+    pub fn starting_paused(&self) -> bool {
+        let cur = self.queue.current().map(|t| t.id.as_str());
+        self.start.as_ref().is_some_and(|s| s.paused && Some(s.track_id.as_str()) == cur)
+    }
+
+    /// Whether the queue/current track changed since the last call (resets it).
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// What the resume file should hold now.
+    pub fn persist(&self) -> Persist<'_> {
+        if self.queue.current().is_none() {
+            return Persist::Clear;
+        }
+        if self.failed_start_ms.is_some() {
+            return Persist::Save(&self.queue);
+        }
+        if self.stopped {
+            if self.errors_in_row >= MAX_ERRORS_IN_ROW {
+                return Persist::Keep("stopped after errors");
+            }
+            return Persist::Clear;
+        }
+        Persist::Save(&self.queue)
+    }
+
+    /// Position in the current track to save: the player's (`live_ms`) once it reports on the
+    /// current track, else where it was asked to start.
+    pub fn resume_position(&self, status: &Status, live_ms: u64) -> u64 {
+        let Some(cur) = self.queue.current() else { return 0 };
+        if let Some(ms) = self.failed_start_ms {
+            return ms;
+        }
+        if status.track_id.as_deref() == Some(cur.id.as_str()) && matches!(status.state, PlayState::Playing | PlayState::Paused) {
+            return live_ms;
+        }
+        match &self.start {
+            Some(s) if s.track_id == cur.id => s.ms,
+            _ => 0,
         }
     }
 
@@ -150,6 +238,7 @@ impl Controller {
             None => {
                 info!("next ({source}): end of the queue, stopping");
                 self.stopped = true;
+                self.dirty = true;
                 self.player.stop(source);
             }
         }
@@ -162,12 +251,14 @@ impl Controller {
         }
     }
 
-    /// Start the current queue track again from 0 (play pressed after the queue stopped).
+    /// Start the current queue track again from 0 (play pressed after the queue stopped), or
+    /// where its failed paused start was.
     pub fn replay_current(&mut self, source: &'static str) -> bool {
         if self.queue.current().is_none() {
             return false;
         }
-        self.start_current(source);
+        let ms = self.failed_start_ms.unwrap_or(0);
+        self.start_at(source, ms, false, true);
         true
     }
 
@@ -249,17 +340,26 @@ impl Controller {
     }
 
     fn start_current_at(&mut self, source: &'static str, start_ms: u64, paused: bool) {
+        self.start_at(source, start_ms, paused, true);
+    }
+
+    /// `record`: add it to history (not for a restored track: it was when it first played).
+    fn start_at(&mut self, source: &'static str, start_ms: u64, paused: bool, record: bool) {
         let Some(t) = self.queue.current().cloned() else {
             debug!("nothing to play");
             return;
         };
         self.queue_ended = false;
         self.stopped = false;
+        self.failed_start_ms = None;
+        self.start = Some(Start { track_id: t.id.clone(), ms: start_ms, paused });
         let mut req = self.request_for(&t, source, self.queue.album_gain());
         req.start_ms = start_ms;
         req.paused = paused;
         self.player.play(req);
-        self.record(&t);
+        if record {
+            self.record(&t);
+        }
         self.after_change();
     }
 
@@ -273,6 +373,7 @@ impl Controller {
 
     /// Preload the next track, prefetch upcoming ones, fetch autoplay when due.
     fn after_change(&mut self) {
+        self.dirty = true;
         let next = self.queue.peek_next().cloned();
         if let Some(n) = &next {
             let req = self.request_for(n, "end of track", self.queue.next_album_gain());
@@ -370,14 +471,29 @@ impl Controller {
                     info!("queue ended after {track_id}");
                     self.queue_ended = true;
                     self.stopped = true;
+                    self.dirty = true;
                 }
             },
-            PlayerEvent::Playing { .. } => self.errors_in_row = 0,
+            PlayerEvent::Playing { track_id, .. } => {
+                self.errors_in_row = 0;
+                if let Some(s) = self.start.as_mut().filter(|s| &s.track_id == track_id) {
+                    s.paused = false;
+                }
+            }
             PlayerEvent::Error { track_id, message } => {
                 self.errors_in_row += 1;
-                if self.errors_in_row >= MAX_ERRORS_IN_ROW {
+                let current = self.queue.current().is_some_and(|t| &t.id == track_id);
+                let paused_start = self.start.as_ref().filter(|s| s.paused && &s.track_id == track_id).map(|s| s.ms);
+                if let (true, Some(ms)) = (current, paused_start) {
+                    // Skipping on would start the next track playing: no surprise audio.
+                    warn!("{track_id} failed while starting paused ({message}); staying on it, stopped (play retries at {ms} ms)");
+                    self.stopped = true;
+                    self.failed_start_ms = Some(ms);
+                    self.dirty = true;
+                } else if self.errors_in_row >= MAX_ERRORS_IN_ROW {
                     warn!("{track_id} failed ({message}); {} failures in a row, stopping", self.errors_in_row);
                     self.stopped = true;
+                    self.dirty = true;
                 } else if self.queue.current().is_some_and(|t| &t.id == track_id) {
                     warn!("{track_id} failed ({message}), skipping to the next track");
                     self.next("skip after error");

@@ -15,7 +15,7 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 ## Layout
 
 - `src/player/`: `mod.rs` API (`Player`, `PlayRequest`, `PlayerEvent`, `Status`), `engine.rs` thread (decode, gapless append, position, events), `decoder.rs` symphonia over `TrackStream`, `output.rs` buffer + cpal/null sink, `prefetch.rs`.
-- `src/queue.rs` pure queue model (entries with stable uids); `src/controller.rs` queue ↔ player ↔ service glue; `src/connect.rs` Spotify Connect receiver (requests → controller, published state); `src/history.rs` history/played contexts/shuffle per context.
+- `src/queue.rs` pure queue model (entries with stable uids); `src/controller.rs` queue ↔ player ↔ service glue; `src/connect.rs` Spotify Connect receiver (requests → controller, published state); `src/history.rs` history/played contexts/shuffle per context; `src/resume.rs` last queue (`queue.json`) restored paused on startup.
 - `src/remote.rs` remote control: pure cluster/Jam state, control target, transfers, optimistic commands (unit tests) + long-poll/command glue; `App::control` routes every playback key through it.
 - `src/spotify.rs` service (cache-first snapshots, login); `src/covers.rs`; `src/models.rs` serde models converted from core records.
 - `src/tui/`: `mod.rs` startup + event loop, `app.rs` state/keys → actions/loading, `pages.rs` page items + selection/scroll/filter, `ui.rs` drawing, `images.rs` cover cache, `keys.rs` keymap + `[keys]`, `focus.rs` spatial pane moves, `term.rs` terminal/stderr/alsa.
