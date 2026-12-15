@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use tracing::debug;
+
 use crate::models::{Album, AlbumPage, Artist, ArtistPage, ContextInfo, ContextRef, PlayedContext, Playlist, SearchResults, Track};
 use crate::queue::{Origin, Queue};
 use crate::remote::QueueEntry;
@@ -163,6 +165,9 @@ impl Item {
     }
 }
 
+/// Track to select on a page: track id + index in the context when known.
+pub type Want = (String, Option<usize>);
+
 pub struct Page {
     pub kind: PageKind,
     pub items: Vec<Item>,
@@ -182,6 +187,9 @@ pub struct Page {
     pub height: u16,
     /// The data has been delivered at least once (vs. still loading).
     pub has_data: bool,
+    /// Track to select once the items are there (`gp`/`ga`): id + index in the context when known.
+    /// Wins over the remembered selection; cleared after the first delivery.
+    pub want: Option<Want>,
 }
 
 impl Page {
@@ -198,6 +206,7 @@ impl Page {
             subtitle: String::new(),
             height: 20,
             has_data: false,
+            want: None,
         }
     }
 
@@ -252,6 +261,26 @@ impl Page {
         let found = keep.and_then(|k| self.view.iter().position(|&i| self.items[i].key().as_deref() == Some(k.as_str())));
         self.sel = found.unwrap_or(old_sel);
         self.fix_sel(true);
+        if let Some((id, index)) = self.want.take()
+            && !self.select_track(&id, index)
+        {
+            debug!("{}: track {id} not on the page, selection unchanged", self.memory_key());
+        }
+    }
+
+    /// Select the context row `index` when it holds track `id`, else the first row with that track.
+    /// Returns whether a row was found (filtered-out rows don't count).
+    pub fn select_track(&mut self, id: &str, index: Option<usize>) -> bool {
+        let is_track = |i: usize| matches!(&self.items[i], Item::Track { track, .. } if track.id == id);
+        let exact = |i: usize| is_track(i) && matches!(&self.items[i], Item::Track { role: TrackRole::Context(c), .. } if Some(*c) == index);
+        let found = self.view.iter().position(|&i| exact(i)).or_else(|| self.view.iter().position(|&i| is_track(i)));
+        match found {
+            Some(s) => {
+                self.sel = s;
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn refilter(&mut self) {
@@ -570,6 +599,34 @@ mod tests {
         let (items, tracks, ctx, _) = build(&p.kind, &Data::Search(r));
         p.set_items(items, tracks, ctx, None);
         assert_eq!(p.selected_key().as_deref(), Some("t:b:1"));
+    }
+
+    #[test]
+    fn want_selects_exact_context_row_else_first_occurrence() {
+        let tracks: Vec<Track> = ["a", "b", "c", "b"].iter().map(|i| track(i)).collect();
+        let build_into = |p: &mut Page, keep: Option<String>| {
+            let (items, t, ctx, _) = build(&p.kind, &Data::Tracks(tracks.clone()));
+            p.set_items(items, t, ctx, keep);
+        };
+        let mut p = Page::new(PageKind::Tab(Tab::Liked));
+        p.want = Some(("b".into(), Some(3)));
+        build_into(&mut p, Some("t:c:2".into()));
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:3"), "want beats the remembered row");
+        assert!(p.want.is_none());
+        build_into(&mut p, None);
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:3"), "kept on refresh");
+
+        assert!(p.select_track("b", None));
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:1"), "no index: first occurrence");
+        assert!(p.select_track("b", Some(0)), "index holds another track: first occurrence");
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:1"));
+        assert!(!p.select_track("zz", Some(1)));
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:1"), "unknown track: unchanged");
+
+        let mut p = Page::new(PageKind::Tab(Tab::Liked));
+        p.want = Some(("zz".into(), None));
+        build_into(&mut p, Some("t:c:2".into()));
+        assert_eq!(p.selected_key().as_deref(), Some("t:c:2"), "missing want falls back to memory");
     }
 
     #[test]
