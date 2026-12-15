@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::models::{Album, AlbumPage, Artist, ArtistPage, ContextInfo, ContextRef, PlayedContext, Playlist, SearchResults, Track};
 use crate::queue::{Origin, Queue};
+use crate::remote::QueueEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
@@ -111,6 +112,8 @@ pub enum TrackRole {
     /// Index into the page's playable `tracks`.
     Context(usize),
     Current,
+    /// Index into the remote device's upcoming tracks (`Remote::queue`).
+    RemoteNext(usize),
     /// Hand-queued, index into the user queue.
     Queued(usize),
     /// Index into `Queue::upcoming_context`.
@@ -454,6 +457,40 @@ pub fn queue_items(q: &Queue) -> (Vec<Item>, String) {
     }
     let sub = format!("{} queued · {} up next", user.len(), up.len());
     (items, sub)
+}
+
+/// The Queue tab while the keys control a remote device or Jam: its now playing, hand-queued
+/// and upcoming tracks (from the cluster).
+pub fn remote_queue_items(current: Option<QueueEntry>, next: Vec<QueueEntry>, on: &str) -> (Vec<Item>, String) {
+    const MAX_UPCOMING: usize = 300;
+    let mut items = Vec::new();
+    if let Some(c) = current {
+        items.push(Item::Header(format!("Now playing on {on}")));
+        let note = match c.provider.as_str() {
+            "queue" => Some("queued"),
+            "autoplay" => Some("autoplay"),
+            _ => None,
+        };
+        items.push(Item::Track { track: c.track, role: TrackRole::Current, note });
+    } else {
+        items.push(Item::Info(format!("Nothing playing on {on}.")));
+    }
+    let queued = next.iter().take_while(|e| e.provider == "queue").count();
+    let total = next.len();
+    for (i, e) in next.into_iter().enumerate().take(MAX_UPCOMING) {
+        if i == 0 && queued > 0 {
+            items.push(Item::Header("Next in queue".into()));
+        }
+        if i == queued {
+            items.push(Item::Header("Next up".into()));
+        }
+        let note = (e.provider == "autoplay").then_some("autoplay");
+        items.push(Item::Track { track: e.track, role: TrackRole::RemoteNext(i), note });
+    }
+    if total > MAX_UPCOMING {
+        items.push(Item::Info(format!("… and {} more", total - MAX_UPCOMING)));
+    }
+    (items, format!("{on} · {queued} queued · {} up next", total - queued))
 }
 
 pub fn format_ms(ms: u64) -> String {

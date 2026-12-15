@@ -5,7 +5,8 @@ locally through the Rust core of [Fastify](https://github.com/Rutger505/fastify)
 session, CDN fetch/decrypt, audio cache), cache-first, so the library shows up instantly and
 cached tracks start with no network.
 
-Status: TUI with local playback; Spotify Connect receiver (other devices can play on fastui).
+Status: TUI with local playback; Spotify Connect receiver (other devices can play on fastui)
+and remote control of other Connect devices and Jams.
 
 ## Install
 
@@ -64,9 +65,37 @@ while typing in the search box; Escape is never needed for that.
 - Playback: `Space` play/pause, `n` next, `p` previous, `<`/`,` and `>`/`.` seek 5 s,
   `+`/`=` and `-`/`_` volume, `s` shuffle, `r` repeat off/all/one
 - `a`: add the selected track to the queue; `d`: remove it (Queue tab)
+- `c`: what the playback keys control (local, the active Connect device, a Jam); `C`: back to
+  local; `J`: join a Jam (paste its invite link)
 - `x`: like/unlike the playing track; `X`: the selected track
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
 - `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/`<C-c>`: quit
+
+## Remote control (Connect, Jam)
+
+fastui follows the account's Connect cluster (its own receiver, see "Spotify Connect", is left
+out). The playback keys (Space, `n`/`p`, seek, `s`, `r`, volume, `a`/`d`, Enter/`P` on
+tracks and contexts) go to one target:
+
+- **Local** (default): fastui's own player, as before.
+- **A Connect device**: when another device (phone, PC) plays while fastui doesn't (or fastui
+  has nothing loaded), the keys switch to it; they follow playback when it moves to another
+  device and fall back to local when nothing is active. The bar, now playing view and Queue tab
+  then show that device's state (position extrapolated between cluster updates, titles/covers
+  from the core's track metadata). Commands are optimistic (undone when they fail) and sent in
+  order by one worker. Volume moves the device's own volume. `P` on a context starts on a random
+  track when the device shuffles and keeps its shuffle state (sent with the play). No transfers: only the active
+  device can be picked.
+- **A Jam** (guest, control mode: the host's speaker plays): `J` + invite link
+  (open.spotify.com/spotify.link/`spotify:socialsession:`), or the account's current Jam in the
+  `c` picker. Commands are plain Connect commands to the host's device (like Fastify's CONTROL
+  mode; `jam_command` is only for listening here), volume included. Leave via the
+  picker (the account leaves). No hosting.
+
+Indicator: the bar title says `⇄ on <device>` / `⇄ on Jam · <host> on <device>` while remote,
+`on this computer · <device> playing (c to control)` while local and another device plays.
+`C` (or Local in `c`) switches back to local; the device keeps playing and isn't re-attached
+until another device becomes active.
 
 ## Updates
 
@@ -115,6 +144,8 @@ Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `m
 
 Overrides (tests, a second account): `FASTUI_CONFIG_DIR`, `FASTUI_DATA_DIR`, `FASTUI_CACHE_DIR`,
 `FASTUI_STATE_DIR`. `FASTUI_NULL_SINK=1`: the TUI decodes without an audio device.
+`FASTUI_CONNECT_ONLY=<device id>`: remote commands only to that Connect device (also when
+it's a Jam's host device), no Jam joins (tests on a real account).
 
 ## Config
 
@@ -146,7 +177,7 @@ While the TUI runs, fastui is a Connect device (type computer, `[connect] name`,
 "fastui (<hostname>)"): phones/PCs list it, transfer or start playback on it and control it (pause/resume,
 skip, previous, seek, shuffle/repeat, volume, queue edits). Playing in fastui itself makes it the
 account's active device (the other one stops); another device taking over pauses fastui; quitting
-unlists it. Controlling other devices from fastui isn't there yet.
+unlists it. Controlling other devices: "Remote control" above.
 
 - `src/connect.rs`: request polling (`connect_next_request`, backoff 2 s doubling to 32 s),
   `ConnectRequest` → controller calls, the published `LocalPlayer` (queue + player status).
@@ -185,6 +216,9 @@ unlists it. Controlling other devices from fastui isn't there yet.
   (`i.scdn.co`, 640 px for now playing, 64/160 px for rows, disk cache of 256 MB).
 - **Controller** (`src/controller.rs`): queue ↔ player ↔ service glue used by the TUI and
   `fastui play`.
+- **Remote** (`src/remote.rs`): Connect cluster + Jam state, control target, optimistic
+  commands (pure, unit-tested) and the long-poll/command glue over the core's
+  `connect_watch`/`connect_command`/`jam_*`.
 - **Connect** (`src/connect.rs`): Spotify Connect receiver on top of the controller (above).
 - **TUI** (`src/tui/`): ratatui + crossterm event stream on tokio; redraws on events, 4 fps
   only while playing, idle otherwise. Covers download/decode/encode off the UI thread and are

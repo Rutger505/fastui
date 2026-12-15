@@ -19,6 +19,8 @@ use crate::connect;
 use crate::controller::Controller;
 use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::player::{PlayState, PlayerEvent, Status};
+use crate::queue::Repeat;
+use crate::remote::{self, Commander, LocalPlay, Remote, RemoteMsg, Target};
 use crate::spotify::Spotify;
 
 /// Network refresh of a page at most this often (R forces it).
@@ -36,8 +38,54 @@ pub enum Msg {
     Lyrics { track_id: String, result: Result<Option<Lyrics>, String> },
     LikeDone { track: Track, liked: bool, result: Result<(), String> },
     Connected(Result<String, String>),
+    Remote(RemoteMsg),
     /// A Spotify Connect request/event for the local player.
     ConnectRequest(Box<fastify_core::IncomingRequest>),
+}
+
+/// A playback action, routed to local playback or the remote target (`App::control`).
+#[derive(Debug, Clone)]
+pub enum Control {
+    PlayPause,
+    Next,
+    Previous,
+    SeekBy(i64),
+    Shuffle,
+    Repeat,
+    VolumeBy(i16),
+    Queue(Track),
+    Play { info: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize> },
+    /// Enter on a Queue page row.
+    PlayItem(TrackRole),
+    RemoveItem(TrackRole),
+}
+
+/// What the now playing bar shows, local or remote.
+pub struct Playback {
+    pub state: PlayState,
+    pub duration_ms: u64,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+    /// Percent; None when unknown/fixed.
+    pub volume: Option<u8>,
+    /// Context title ("from …").
+    pub from: Option<String>,
+}
+
+/// The device picker popup (`c`).
+pub struct Picker {
+    pub sel: usize,
+    /// jam_get in flight / its error.
+    pub jam_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerEntry {
+    Local,
+    Device { id: String, name: String, kind: String, active: bool },
+    Jam,
+    LeaveJam,
+    JoinJam,
 }
 
 pub enum LyricsState {
@@ -50,6 +98,7 @@ pub enum LyricsState {
 pub enum Input {
     Search,
     Filter,
+    JamInvite,
 }
 
 pub struct Notice {
@@ -91,6 +140,11 @@ pub struct App {
     pub lyrics: HashMap<String, LyricsState>,
     pub username: Option<String>,
     pub connect_error: Option<String>,
+    /// Remote control (Connect devices, Jam): which target the playback keys control.
+    pub remote: Remote,
+    pub(crate) commander: Option<Commander>,
+    pub picker: Option<Picker>,
+    pub invite_text: String,
     memory: SelectionMemory,
     pub quit: bool,
     pub dirty: bool,
@@ -134,6 +188,10 @@ impl App {
             lyrics: HashMap::new(),
             username,
             connect_error: None,
+            remote: Remote::from_env(),
+            commander: None,
+            picker: None,
+            invite_text: String::new(),
             memory: SelectionMemory::new(),
             quit: false,
             dirty: true,
@@ -166,6 +224,12 @@ impl App {
             let r = sp.connect().await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Connected(r));
         });
+        // Remote control: follow the cluster (read-only) and Jam pushes; commands go through
+        // one serial worker.
+        let core = self.sp.core().clone();
+        remote::spawn_watch(core.clone(), self.remote_sink());
+        remote::spawn_jam_watch(core.clone(), self.remote_sink());
+        self.commander = Some(Commander::start(core, self.remote_sink()));
         self.ensure(DataKey::Recent, false);
         self.ensure(DataKey::Playlists, false);
         // Liked: the ♥ marks and the Liked tab.
@@ -317,6 +381,7 @@ impl App {
                     self.notify(e, true);
                 }
             },
+            Msg::Remote(m) => self.on_remote(m),
             Msg::ConnectRequest(req) => self.on_connect_request(*req),
             Msg::Connected(r) => {
                 match r {
@@ -400,19 +465,76 @@ impl App {
         self.dirty = true;
     }
 
-    /// Position now, interpolated between the engine's ticks.
+    /// Position now: interpolated between the engine's ticks, or extrapolated from the remote
+    /// device's last state.
     pub fn position_ms(&self) -> u64 {
+        if self.remote.is_remote() {
+            return self.remote.position(remote::now_ms());
+        }
         let p = self.status.position_ms;
         let p = if self.status.state == PlayState::Playing { p + self.status_at.elapsed().as_millis() as u64 } else { p };
         if self.status.duration_ms > 0 { p.min(self.status.duration_ms) } else { p }
     }
 
     pub fn playing(&self) -> bool {
-        self.status.state == PlayState::Playing
+        self.playback().state == PlayState::Playing
     }
 
-    pub fn current_track(&self) -> Option<&Track> {
-        self.ctl.as_ref()?.queue.current()
+    /// What plays on the target the keys control.
+    pub fn current_track(&self) -> Option<Track> {
+        if self.remote.is_remote() {
+            return self.remote.current_track();
+        }
+        self.ctl.as_ref()?.queue.current().cloned()
+    }
+
+    /// Playback state of the target the keys control (now playing bar).
+    pub fn playback(&self) -> Playback {
+        if self.remote.is_remote() {
+            let Some(s) = self.remote.state() else {
+                return Playback { state: PlayState::Stopped, duration_ms: 0, shuffle: false, repeat: Repeat::Off, volume: None, from: None };
+            };
+            let state = match (&s.track, s.is_playing) {
+                (None, _) => PlayState::Stopped,
+                (Some(_), true) => PlayState::Playing,
+                (Some(_), false) => PlayState::Paused,
+            };
+            let repeat = if s.repeat_track {
+                Repeat::Track
+            } else if s.repeat_context {
+                Repeat::Context
+            } else {
+                Repeat::Off
+            };
+            let volume = self
+                .remote
+                .control_device()
+                .and_then(|id| s.devices.iter().find(|d| d.id == id && d.volume_steps > 0))
+                .map(|d| ((d.volume as u64 * 100 + 32_767) / 65_535) as u8);
+            let from = s.context_uri.as_deref().and_then(|u| self.context_title(u));
+            let duration_ms = if s.duration_ms > 0 { s.duration_ms } else { self.remote.current_track().map_or(0, |t| t.duration_ms) };
+            return Playback { state, duration_ms, shuffle: s.shuffle, repeat, volume, from };
+        }
+        let q = self.ctl.as_ref().map(|c| &c.queue);
+        Playback {
+            state: self.status.state.clone(),
+            duration_ms: if self.status.duration_ms > 0 { self.status.duration_ms } else { q.and_then(|q| q.current()).map_or(0, |t| t.duration_ms) },
+            shuffle: q.is_some_and(|q| q.shuffle()),
+            repeat: q.map_or(Repeat::Off, |q| q.repeat()),
+            volume: self.ctl.as_ref().map(|c| c.player().volume()),
+            from: q.and_then(|q| q.context()).map(|c| c.title.clone()),
+        }
+    }
+
+    /// Title for a remote context uri when it's in the library or the playing track's album.
+    fn context_title(&self, uri: &str) -> Option<String> {
+        let mut parts = uri.split(':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("spotify"), Some("playlist"), Some(id)) => self.library().iter().find(|p| p.id == id).map(|p| p.name.clone()),
+            (Some("spotify"), Some("album"), Some(id)) => self.remote.current_track().filter(|t| t.album_id.as_deref() == Some(id)).map(|t| t.album),
+            (Some("spotify"), Some("user"), _) if uri.ends_with(":collection") => Some("Liked Songs".into()),
+            _ => None,
+        }
     }
 
     pub fn notify(&mut self, text: String, error: bool) {
@@ -453,7 +575,7 @@ impl App {
     /// Before drawing: fetch what the visible page needs (lyrics).
     pub fn prepare(&mut self) {
         if self.top().kind == PageKind::NowPlaying
-            && let Some(t) = self.current_track().cloned()
+            && let Some(t) = self.current_track()
             && !self.lyrics.contains_key(&t.id)
         {
             self.lyrics.insert(t.id.clone(), LyricsState::Loading);
@@ -586,7 +708,12 @@ impl App {
     }
 
     fn fill_queue_page(&self, page: &mut Page) {
-        if let Some(ctl) = &self.ctl {
+        if let Some(on) = self.remote.label() {
+            let (current, next) = self.remote.queue();
+            let (items, sub) = pages::remote_queue_items(current, next, &on);
+            page.set_items(items, vec![], None, None);
+            page.subtitle = sub;
+        } else if let Some(ctl) = &self.ctl {
             let (items, sub) = pages::queue_items(&ctl.queue);
             page.set_items(items, vec![], None, None);
             page.subtitle = sub;
@@ -653,6 +780,10 @@ impl App {
             self.input_key(mode, ch);
             return;
         }
+        if self.picker.is_some() {
+            self.picker_key(ch);
+            return;
+        }
         match self.keymap.feed(ch) {
             Feed::Action(a) => self.act(a),
             Feed::Pending | Feed::Unbound => {}
@@ -689,6 +820,7 @@ impl App {
         }
         let text = match mode {
             Input::Search => &mut self.search_text,
+            Input::JamInvite => &mut self.invite_text,
             Input::Filter => self.stack.last_mut().expect("stack").filter.get_or_insert_with(String::new),
         };
         let mut changed = false;
@@ -702,6 +834,9 @@ impl App {
                 if mode == Input::Search {
                     self.search_due = None;
                     self.run_search(true);
+                }
+                if mode == Input::JamInvite {
+                    self.join_jam();
                 }
                 return;
             }
@@ -739,6 +874,7 @@ impl App {
                     self.search_due = (n >= 2).then(|| Instant::now() + SEARCH_DEBOUNCE);
                 }
                 Input::Filter => self.top_mut().refilter(),
+                Input::JamInvite => {}
             }
         }
     }
@@ -751,6 +887,8 @@ impl App {
             p.refilter();
         } else if mode == Input::Filter && self.top().filter.as_deref() == Some("") {
             self.top_mut().filter = None;
+        } else if mode == Input::JamInvite && cancel {
+            self.invite_text.clear();
         }
         self.dirty = true;
     }
@@ -785,39 +923,21 @@ impl App {
                     self.top_mut().filter.get_or_insert_with(String::new);
                 }
             }
-            PlayPause => self.play_pause(),
-            Next => {
-                if let Some(c) = &mut self.ctl {
-                    c.next("key");
-                }
-            }
-            Previous => {
-                let pos = self.position_ms();
-                if let Some(c) = &mut self.ctl {
-                    c.previous(pos, "key");
-                }
-            }
-            SeekBack => self.seek(-(SEEK_STEP_MS as i64)),
-            SeekForward => self.seek(SEEK_STEP_MS as i64),
-            VolumeUp => self.volume(VOLUME_STEP as i16),
-            VolumeDown => self.volume(-(VOLUME_STEP as i16)),
-            Shuffle => {
-                if let Some(c) = &mut self.ctl {
-                    c.toggle_shuffle();
-                    let on = c.queue.shuffle();
-                    self.notify(format!("shuffle {}", if on { "on" } else { "off" }), false);
-                    self.refresh_queue_page();
-                }
-            }
-            Repeat => {
-                if let Some(c) = &mut self.ctl {
-                    let r = c.cycle_repeat();
-                    self.notify(format!("repeat {}", format!("{r:?}").to_lowercase()), false);
-                }
-            }
+            PlayPause => self.control(Control::PlayPause),
+            Next => self.control(Control::Next),
+            Previous => self.control(Control::Previous),
+            SeekBack => self.control(Control::SeekBy(-(SEEK_STEP_MS as i64))),
+            SeekForward => self.control(Control::SeekBy(SEEK_STEP_MS as i64)),
+            VolumeUp => self.control(Control::VolumeBy(VOLUME_STEP as i16)),
+            VolumeDown => self.control(Control::VolumeBy(-(VOLUME_STEP as i16))),
+            Shuffle => self.control(Control::Shuffle),
+            Repeat => self.control(Control::Repeat),
             AddToQueue => self.add_selected_to_queue(),
             RemoveFromQueue => self.remove_selected_from_queue(),
-            Like => match self.current_track().cloned() {
+            Devices => self.open_picker(),
+            ControlLocal => self.control_local_target(),
+            JoinJam => self.start_jam_input(),
+            Like => match self.current_track() {
                 Some(t) => self.toggle_like(t),
                 None => self.notify("nothing playing".into(), false),
             },
@@ -828,7 +948,7 @@ impl App {
             NowPlaying => self.toggle_now_playing(),
             GoAlbum => self.go_album(),
             GoArtist => self.go_artist(),
-            GoContext => match self.ctl.as_ref().and_then(|c| c.queue.context().cloned()) {
+            GoContext => match self.playing_context() {
                 Some(info) => self.open_context(info, false),
                 None => self.notify("not playing from a playlist/album".into(), false),
             },
@@ -929,7 +1049,7 @@ impl App {
 
     /// The selected track in Main, else the playing one.
     fn target_track(&self) -> Option<Track> {
-        self.selected_track().or_else(|| self.current_track().cloned())
+        self.selected_track().or_else(|| self.current_track())
     }
 
     fn go_album(&mut self) {
@@ -980,10 +1100,6 @@ impl App {
     // --- playback ---
 
     fn play_track(&mut self, track: Track, role: TrackRole) {
-        let Some(ctl) = &mut self.ctl else {
-            self.notify("player not ready".into(), true);
-            return;
-        };
         match role {
             TrackRole::Context(i) => {
                 let p = self.top();
@@ -994,30 +1110,373 @@ impl App {
                     self.play(None, vec![track], Some(0));
                 }
             }
-            TrackRole::Current => ctl.player().seek(0, "key"),
-            TrackRole::Queued(i) => ctl.play_queued(i, "key"),
-            TrackRole::Upcoming(i) => ctl.skip_to_context(i, "key"),
+            role => self.control(Control::PlayItem(role)),
         }
-        self.refresh_queue_page();
     }
 
     fn play(&mut self, info: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize>) {
-        let Some(ctl) = &mut self.ctl else {
-            self.notify("player not ready".into(), true);
-            return;
-        };
         if tracks.is_empty() {
             self.notify("nothing to play".into(), true);
             return;
         }
-        ctl.play_context(info.clone(), tracks, start, "key");
-        if info.is_some() {
-            // Played contexts lead Home's list right away.
-            let recent = self.sp.cached_recent();
-            self.data.insert(DataKey::Recent, Data::Recent(recent));
-            self.rebuild_pages(&DataKey::Recent);
+        self.control(Control::Play { info, tracks, start });
+    }
+
+    // --- control target: local playback or a remote device/Jam ---
+
+    /// Every playback action goes through here: local playback, or the remote target.
+    pub fn control(&mut self, c: Control) {
+        if self.remote.is_remote() {
+            self.control_remote(c);
+        } else {
+            self.control_local(c);
         }
         self.refresh_queue_page();
+        self.dirty = true;
+    }
+
+    fn control_local(&mut self, c: Control) {
+        match c {
+            Control::PlayPause => return self.play_pause(),
+            Control::SeekBy(d) => return self.seek(d),
+            Control::VolumeBy(d) => return self.volume(d),
+            _ => {}
+        }
+        let pos = self.position_ms();
+        let Some(ctl) = &mut self.ctl else {
+            self.notify("player not ready".into(), true);
+            return;
+        };
+        match c {
+            Control::PlayPause | Control::SeekBy(_) | Control::VolumeBy(_) => unreachable!("handled above"),
+            Control::Next => ctl.next("key"),
+            Control::Previous => ctl.previous(pos, "key"),
+            Control::Shuffle => {
+                ctl.toggle_shuffle();
+                let on = ctl.queue.shuffle();
+                self.notify(format!("shuffle {}", if on { "on" } else { "off" }), false);
+            }
+            Control::Repeat => {
+                let r = ctl.cycle_repeat();
+                self.notify(format!("repeat {}", format!("{r:?}").to_lowercase()), false);
+            }
+            Control::Queue(t) => {
+                ctl.add_to_queue(t.clone());
+                self.notify(format!("queued {}", t.title), false);
+            }
+            Control::Play { info, tracks, start } => {
+                ctl.play_context(info.clone(), tracks, start, "key");
+                if info.is_some() {
+                    // Played contexts lead Home's list right away.
+                    let recent = self.sp.cached_recent();
+                    self.data.insert(DataKey::Recent, Data::Recent(recent));
+                    self.rebuild_pages(&DataKey::Recent);
+                }
+            }
+            Control::PlayItem(TrackRole::Current) => ctl.player().seek(0, "key"),
+            Control::PlayItem(TrackRole::Queued(i)) => ctl.play_queued(i, "key"),
+            Control::PlayItem(TrackRole::Upcoming(i)) => ctl.skip_to_context(i, "key"),
+            Control::RemoveItem(TrackRole::Queued(i)) => ctl.remove_queued(i),
+            Control::PlayItem(role) | Control::RemoveItem(role) => {
+                debug!("{role:?} isn't a local queue row (the page changed), ignored");
+                self.notify("the queue changed meanwhile, try again".into(), false);
+            }
+        }
+    }
+
+    fn control_remote(&mut self, c: Control) {
+        use remote::Action as A;
+        let a = match c {
+            Control::PlayPause => A::PlayPause,
+            Control::Next => A::Next,
+            Control::Previous => A::Previous,
+            Control::SeekBy(d) => A::SeekBy(d),
+            Control::Shuffle => A::Shuffle,
+            Control::Repeat => A::Repeat,
+            Control::VolumeBy(d) => A::VolumeBy(d as i32),
+            Control::Queue(t) => A::Queue(t),
+            Control::Play { info, tracks, start } => {
+                let user = self.sp.cached_username();
+                A::Play { context_uri: info.and_then(|i| i.context.uri(user.as_deref())), tracks, start }
+            }
+            Control::PlayItem(TrackRole::Current) => A::SeekBy(i64::MIN / 2),
+            Control::PlayItem(TrackRole::RemoteNext(i)) => A::SkipTo(i),
+            Control::RemoveItem(TrackRole::RemoteNext(i)) => A::Remove(i),
+            Control::PlayItem(role) | Control::RemoveItem(role) => {
+                debug!("{role:?} isn't a remote queue row (the page changed), ignored");
+                self.notify("the queue changed meanwhile, try again".into(), false);
+                return;
+            }
+        };
+        let quiet = matches!(a, A::PlayPause | A::Next | A::Previous | A::SeekBy(_) | A::SkipTo(_));
+        match self.remote.command(a, remote::now_ms()) {
+            Ok(out) => {
+                if !quiet {
+                    self.notify(format!("{} on {}", out.label, out.to), false);
+                }
+                match &self.commander {
+                    Some(c) => c.send(out),
+                    None => {
+                        warn!("remote {} not sent: no command worker (not connected)", out.label);
+                        self.remote.command_done(Err("not connected".into()), &out.label);
+                    }
+                }
+            }
+            Err(e) => {
+                debug!("remote command refused: {e}");
+                self.notify(e, false);
+            }
+        }
+    }
+
+    /// `C`: keys back to local playback.
+    fn control_local_target(&mut self) {
+        match self.remote.label() {
+            Some(was) => {
+                self.remote.choose_local();
+                info!("keys control local playback (was {was})");
+                self.notify(format!("keys control local playback ({was} keeps playing)"), false);
+            }
+            None => self.notify("keys already control local playback".into(), false),
+        }
+        self.refresh_queue_page();
+    }
+
+    /// The playlist/album/artist the target plays from.
+    fn playing_context(&self) -> Option<ContextInfo> {
+        if !self.remote.is_remote() {
+            return self.ctl.as_ref().and_then(|c| c.queue.context().cloned());
+        }
+        let uri = self.remote.state()?.context_uri.clone()?;
+        let mut parts = uri.split(':');
+        let (Some("spotify"), Some(kind), Some(id)) = (parts.next(), parts.next(), parts.next()) else { return None };
+        let title = self.context_title(&uri);
+        let (context, label) = match kind {
+            "playlist" => (ContextRef::Playlist(id.into()), "Playlist"),
+            "album" => (ContextRef::Album(id.into()), "Album"),
+            "artist" => (ContextRef::Artist(id.into()), "Artist"),
+            "user" if uri.ends_with(":collection") => (ContextRef::Liked, "Collection"),
+            _ => return None,
+        };
+        if context == ContextRef::Liked {
+            return Some(ContextInfo::liked());
+        }
+        Some(ContextInfo { context, title: title.unwrap_or_else(|| label.into()), subtitle: label.into(), image_url: None })
+    }
+
+    fn remote_sink(&self) -> remote::Sink {
+        let tx = self.tx.clone();
+        Arc::new(move |m| tx.send(Msg::Remote(m)).is_ok())
+    }
+
+    fn local_play(&self) -> LocalPlay {
+        LocalPlay { playing: self.status.state == PlayState::Playing, has_track: self.ctl.as_ref().is_some_and(|c| c.queue.current().is_some()) }
+    }
+
+    fn on_remote(&mut self, m: RemoteMsg) {
+        self.dirty = true;
+        match m {
+            RemoteMsg::State(s) => {
+                let before = self.remote.target();
+                if let Some(n) = self.remote.on_state(*s, self.local_play()) {
+                    info!("{n}");
+                    self.notify(n, false);
+                }
+                if self.remote.target() != before {
+                    debug!("control target {before:?} -> {:?}", self.remote.target());
+                }
+                let ids = self.remote.missing_meta();
+                if !ids.is_empty() {
+                    debug!("fetching metadata of {} remote tracks", ids.len());
+                    remote::fetch_meta(self.sp.clone(), self.remote_sink(), ids);
+                }
+                self.refresh_queue_page();
+            }
+            RemoteMsg::Meta { ids, result } => {
+                match result {
+                    Ok(tracks) => self.remote.meta_loaded(&ids, tracks),
+                    Err(e) => {
+                        warn!("remote track metadata ({} tracks): {e}", ids.len());
+                        self.remote.meta_failed(&ids);
+                    }
+                }
+                self.refresh_queue_page();
+            }
+            RemoteMsg::CmdDone { label, to, result } => {
+                if let Err(e) = &result {
+                    self.notify(format!("{label} on {to}: {e}"), true);
+                }
+                self.remote.command_done(result, &label);
+                self.refresh_queue_page();
+            }
+            RemoteMsg::Jam { cause, result } => {
+                if let Some(p) = &mut self.picker {
+                    p.jam_status = Some(match &result {
+                        Ok(None) => "not in a Jam".into(),
+                        Ok(Some(_)) => String::new(),
+                        Err(e) => format!("Jam: {e}"),
+                    })
+                    .filter(|s| !s.is_empty());
+                }
+                match result {
+                    Ok(j) => {
+                        debug!("jam read ({cause}): {}", j.as_ref().map_or("not in a Jam".to_string(), |j| format!("{} ({} members, host {})", j.session_id, j.members.len(), j.host_name)));
+                        if let Some(n) = self.remote.set_jam(j) {
+                            info!("{n}");
+                            self.notify(n, false);
+                        }
+                    }
+                    Err(e) => warn!("reading the Jam ({cause}) failed: {e}"),
+                }
+                self.refresh_queue_page();
+            }
+            RemoteMsg::JamPush { reason } => {
+                if matches!(reason.as_str(), "YOU_WERE_KICKED" | "SESSION_DELETED")
+                    && let Some(n) = self.remote.set_jam(None)
+                {
+                    info!("{n} (push {reason})");
+                    self.notify(n, false);
+                }
+                if self.remote.jam().is_some() || self.picker.is_some() {
+                    remote::jam_get(self.sp.core().clone(), self.remote_sink(), &format!("push {reason}"));
+                }
+            }
+            RemoteMsg::Joined(Ok(j)) => {
+                info!("joined {}'s Jam {} as a remote ({} members)", j.host_name, j.session_id, j.members.len());
+                self.remote.set_jam(Some(j));
+                match self.remote.attach_jam() {
+                    Ok(()) => {
+                        let label = self.remote.label().unwrap_or_default();
+                        self.notify(format!("joined: keys control {label}"), false);
+                    }
+                    Err(e) => self.notify(format!("joined, but {e}"), true),
+                }
+                self.refresh_queue_page();
+            }
+            RemoteMsg::Joined(Err(e)) => {
+                warn!("joining the Jam failed: {e}");
+                self.notify(format!("joining the Jam failed: {e}"), true);
+            }
+            RemoteMsg::Left { result: Ok(()) } => {
+                let n = self.remote.set_jam(None).unwrap_or_else(|| "left the Jam".into());
+                info!("{n}");
+                self.notify(n, false);
+                self.refresh_queue_page();
+            }
+            RemoteMsg::Left { result: Err(e) } => {
+                warn!("leaving the Jam failed: {e}");
+                self.notify(format!("leaving the Jam failed: {e}"), true);
+            }
+        }
+    }
+
+    // --- device picker, Jam ---
+
+    pub fn picker_entries(&self) -> Vec<PickerEntry> {
+        let active = self.remote.active_device();
+        let mut v = vec![PickerEntry::Local];
+        v.extend(self.remote.devices().iter().map(|d| PickerEntry::Device {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            active: active == Some(d.id.as_str()),
+        }));
+        if self.remote.jam().is_some() {
+            v.push(PickerEntry::Jam);
+            v.push(PickerEntry::LeaveJam);
+        }
+        v.push(PickerEntry::JoinJam);
+        v
+    }
+
+    fn open_picker(&mut self) {
+        let entries = self.picker_entries();
+        // Start on what the keys control now.
+        let sel = match self.remote.target() {
+            Target::Local => 0,
+            Target::Device(id) => entries.iter().position(|e| matches!(e, PickerEntry::Device { id: d, .. } if *d == id)).unwrap_or(0),
+            Target::Jam(_) => entries.iter().position(|e| *e == PickerEntry::Jam).unwrap_or(0),
+        };
+        self.picker = Some(Picker { sel, jam_status: Some("checking for a Jam…".into()) });
+        remote::jam_get(self.sp.core().clone(), self.remote_sink(), "device picker");
+    }
+
+    fn picker_key(&mut self, ch: Chord) {
+        let len = self.picker_entries().len();
+        let Some(p) = &mut self.picker else { return };
+        match self.keymap.lookup(ch) {
+            Some(Action::Down) => p.sel = (p.sel + 1).min(len - 1),
+            Some(Action::Up) => p.sel = p.sel.saturating_sub(1),
+            Some(Action::Top) => p.sel = 0,
+            Some(Action::Bottom) => p.sel = len - 1,
+            Some(Action::Activate | Action::Open) => {
+                let sel = p.sel.min(len - 1);
+                if let Some(e) = self.picker_entries().into_iter().nth(sel) {
+                    self.pick(e);
+                }
+            }
+            Some(Action::Cancel | Action::Back | Action::Devices | Action::Quit) => self.picker = None,
+            _ => {}
+        }
+    }
+
+    fn pick(&mut self, e: PickerEntry) {
+        match e {
+            PickerEntry::Local => {
+                self.picker = None;
+                self.control_local_target();
+            }
+            PickerEntry::Device { id, name, .. } => match self.remote.choose_device(&id) {
+                Ok(()) => {
+                    self.picker = None;
+                    info!("keys control {name} (picked)");
+                    self.notify(format!("keys control {name}"), false);
+                }
+                Err(e) => self.notify(e, false),
+            },
+            PickerEntry::Jam => match self.remote.attach_jam() {
+                Ok(()) => {
+                    self.picker = None;
+                    let label = self.remote.label().unwrap_or_default();
+                    info!("keys control {label} (picked)");
+                    self.notify(format!("keys control {label}"), false);
+                }
+                Err(e) => self.notify(e, false),
+            },
+            PickerEntry::LeaveJam => {
+                self.picker = None;
+                if let Some(id) = self.remote.jam().map(|j| j.session_id.clone()) {
+                    self.notify("leaving the Jam…".into(), false);
+                    remote::jam_leave(self.sp.core().clone(), self.remote_sink(), id);
+                }
+            }
+            PickerEntry::JoinJam => {
+                self.picker = None;
+                self.start_jam_input();
+            }
+        }
+        self.refresh_queue_page();
+    }
+
+    fn start_jam_input(&mut self) {
+        self.picker = None;
+        self.input = Some(Input::JamInvite);
+        self.invite_text.clear();
+    }
+
+    fn join_jam(&mut self) {
+        let invite = std::mem::take(&mut self.invite_text);
+        if invite.trim().is_empty() {
+            self.notify("no invite link given".into(), false);
+            return;
+        }
+        if std::env::var(remote::ONLY_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+            warn!("{}: not joining a Jam", remote::ONLY_ENV);
+            self.notify(format!("{} is set: no Jam joins", remote::ONLY_ENV), true);
+            return;
+        }
+        self.notify("joining the Jam…".into(), false);
+        remote::jam_join(self.sp.core().clone(), self.remote_sink(), invite);
     }
 
     /// P: a track plays like Enter; a playlist/album/artist plays from its first track (a random
@@ -1105,25 +1564,17 @@ impl App {
     }
 
     fn add_selected_to_queue(&mut self) {
-        let Some(t) = self.selected_track() else {
-            self.notify("select a track to queue".into(), false);
-            return;
-        };
-        let Some(ctl) = &mut self.ctl else { return };
-        ctl.add_to_queue(t.clone());
-        self.notify(format!("queued {}", t.title), false);
-        self.refresh_queue_page();
+        match self.selected_track() {
+            Some(t) => self.control(Control::Queue(t)),
+            None => self.notify("select a track to queue".into(), false),
+        }
     }
 
     fn remove_selected_from_queue(&mut self) {
-        let Some(Item::Track { role: TrackRole::Queued(i), .. }) = self.top().selected().cloned() else {
-            self.notify("only hand-queued tracks can be removed (Queue page)".into(), false);
-            return;
-        };
-        if let Some(ctl) = &mut self.ctl {
-            ctl.remove_queued(i);
+        match self.top().selected().cloned() {
+            Some(Item::Track { role: role @ (TrackRole::Queued(_) | TrackRole::RemoteNext(_)), .. }) => self.control(Control::RemoveItem(role)),
+            _ => self.notify("only queued tracks can be removed (Queue page)".into(), false),
         }
-        self.refresh_queue_page();
     }
 
     fn toggle_like(&mut self, track: Track) {

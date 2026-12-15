@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear};
 use ratatui_image::Image;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, Input, LyricsState};
+use super::app::{App, Input, LyricsState, PickerEntry};
 use super::focus::Pane;
 use super::images::Images;
 use super::keys::{Action, format_keys};
@@ -19,6 +19,7 @@ use crate::covers::CoverSize;
 use crate::models::{ContextRef, Track};
 use crate::player::PlayState;
 use crate::queue::Repeat;
+use crate::remote::Target;
 
 const ACCENT: Color = Color::Rgb(30, 215, 96);
 const DIM: Color = Color::Rgb(140, 140, 150);
@@ -29,6 +30,8 @@ const SEL_UNFOCUSED: Color = Color::Rgb(34, 34, 42);
 const PLACEHOLDER: Color = Color::Rgb(40, 40, 48);
 const LIKED_BG: Color = Color::Rgb(80, 56, 170);
 const ERROR: Color = Color::Rgb(240, 90, 90);
+/// Remote control indicator (keys control another device / a Jam).
+const REMOTE: Color = Color::Rgb(250, 200, 70);
 const SIDEBAR_W: u16 = 30;
 const BAR_H: u16 = 6;
 
@@ -47,6 +50,9 @@ pub fn draw(f: &mut Frame, app: &mut App, img: &mut Images) {
     draw_main(f, app, img, main);
     draw_bar(f, app, img, bar);
     draw_status(f, app, img, status);
+    if app.picker.is_some() {
+        draw_picker(f, app, area);
+    }
     if let Some(scroll) = app.help {
         draw_help(f, app, scroll, area);
     }
@@ -265,7 +271,8 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
     let first = app.top_mut().scroll_into_view(area.height);
     let app = &*app;
     let page = app.top();
-    let playing_id = app.current_track().map(|t| t.id.as_str());
+    let playing_track = app.current_track();
+    let playing_id = playing_track.as_ref().map(|t| t.id.as_str());
     // Every row there is liked: no hearts.
     let show_liked = page.kind != PageKind::Tab(Tab::Liked);
     // Album pages: every row has the same album.
@@ -287,7 +294,7 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
                 put(f.buffer_mut(), row.x + 1, y, t, row.width.saturating_sub(2), Style::default().fg(DIM));
             }
             Item::Track { track, role, note } => {
-                let playing = playing_id == Some(track.id.as_str()) && !matches!(role, TrackRole::Queued(_) | TrackRole::Upcoming(_));
+                let playing = playing_id == Some(track.id.as_str()) && !matches!(role, TrackRole::Queued(_) | TrackRole::Upcoming(_) | TrackRole::RemoteNext(_));
                 let liked = show_liked && app.liked.contains(&track.id);
                 draw_track_row(f, img, row, track, RowFlags { selected, focused, playing, liked, album: show_album }, *note);
             }
@@ -410,7 +417,7 @@ fn draw_track_row(f: &mut Frame, img: &mut Images, row: Rect, t: &Track, flags: 
 // --- now playing ---
 
 fn draw_now_playing(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
-    let Some(t) = app.current_track().cloned() else {
+    let Some(t) = app.current_track() else {
         put(f.buffer_mut(), area.x + 1, area.y, "Nothing playing.", area.width.saturating_sub(2), Style::default().fg(DIM));
         return;
     };
@@ -480,12 +487,17 @@ fn draw_now_playing(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
 
 fn draw_bar(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
     let focused = app.focus == Pane::Player;
-    let b = block(" Now Playing ", focused);
+    let b = block(bar_title(app), focused);
     let inner = b.inner(area);
     f.render_widget(b, area);
-    let Some(t) = app.current_track().cloned() else {
-        let msg = if app.ctl.is_none() { "starting the player…" } else { "Nothing playing. Enter plays a track, P plays a playlist/album." };
-        put(f.buffer_mut(), inner.x + 1, inner.y, msg, inner.width.saturating_sub(2), Style::default().fg(DIM));
+    let remote = app.remote.label();
+    let Some(t) = app.current_track() else {
+        let msg = match &remote {
+            Some(on) => format!("Nothing playing on {on}. C: back to local playback."),
+            None if app.ctl.is_none() => "starting the player…".into(),
+            None => "Nothing playing. Enter plays a track, P plays a playlist/album.".into(),
+        };
+        put(f.buffer_mut(), inner.x + 1, inner.y, &msg, inner.width.saturating_sub(2), Style::default().fg(DIM));
         return;
     };
     let mut tx = inner.x + 1;
@@ -506,7 +518,7 @@ fn draw_bar(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
     put(buf, tx, y + 1, &format!("{} · {}", t.artists, t.album), w, Style::default().fg(DIM));
     if inner.height >= 3 {
         let pos = app.position_ms();
-        let dur = if app.status.duration_ms > 0 { app.status.duration_ms } else { t.duration_ms };
+        let dur = app.playback().duration_ms;
         let (l, r) = (format_ms(pos), format_ms(dur));
         let bar_w = w.saturating_sub(l.width() as u16 + r.width() as u16 + 2) as usize;
         let done = if dur > 0 { ((pos as f64 / dur as f64) * bar_w as f64).round() as usize } else { 0 }.min(bar_w);
@@ -515,18 +527,16 @@ fn draw_bar(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
         let x = put(buf, x, y + 2, &"─".repeat(bar_w - done), (bar_w - done) as u16, Style::default().fg(FAINT));
         put(buf, x + 1, y + 2, &r, 10, Style::default().fg(DIM));
     }
-    if inner.height >= 4
-        && let Some(ctl) = &app.ctl
-    {
-        let q = &ctl.queue;
-        let state = match app.status.state {
+    if inner.height >= 4 && (app.ctl.is_some() || remote.is_some()) {
+        let pb = app.playback();
+        let state = match pb.state {
             PlayState::Playing => Span::styled("▶ playing", Style::default().fg(ACCENT)),
             PlayState::Paused => Span::styled("⏸ paused", Style::default().fg(Color::Yellow)),
             PlayState::Loading => Span::styled("… loading", Style::default().fg(DIM)),
             PlayState::Stopped => Span::styled("■ stopped", Style::default().fg(DIM)),
         };
         let on = |b: bool| if b { Style::default().fg(ACCENT) } else { Style::default().fg(FAINT) };
-        let repeat = match q.repeat() {
+        let repeat = match pb.repeat {
             Repeat::Off => "repeat off",
             Repeat::Context => "repeat all",
             Repeat::Track => "repeat one",
@@ -534,17 +544,89 @@ fn draw_bar(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
         let mut spans = vec![
             state,
             Span::raw("   "),
-            Span::styled(if q.shuffle() { "shuffle on" } else { "shuffle off" }, on(q.shuffle())),
+            Span::styled(if pb.shuffle { "shuffle on" } else { "shuffle off" }, on(pb.shuffle)),
             Span::raw("   "),
-            Span::styled(repeat, on(q.repeat() != Repeat::Off)),
-            Span::raw("   "),
-            Span::styled(format!("vol {}%", ctl.player().volume()), Style::default().fg(DIM)),
+            Span::styled(repeat, on(pb.repeat != Repeat::Off)),
         ];
-        if let Some(c) = q.context() {
+        if let Some(v) = pb.volume {
             spans.push(Span::raw("   "));
-            spans.push(Span::styled(format!("from {}", c.title), Style::default().fg(FAINT)));
+            spans.push(Span::styled(format!("vol {v}%"), Style::default().fg(DIM)));
+        }
+        if let Some(c) = pb.from {
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled(format!("from {c}"), Style::default().fg(FAINT)));
+        }
+        if let Some(e) = &app.remote.error {
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled(e.clone(), Style::default().fg(ERROR)));
         }
         buf.set_line(tx, y + 3, &Line::from(spans), w);
+    }
+}
+
+/// " Now Playing " plus what the keys control: a remote device/Jam (highlighted), or a hint
+/// when another device plays while the keys control local.
+fn bar_title(app: &App) -> Line<'static> {
+    let mut spans = vec![Span::raw(" Now Playing ")];
+    match app.remote.label() {
+        Some(on) => {
+            spans.push(Span::styled(format!("⇄ on {on} "), Style::default().fg(Color::Black).bg(REMOTE)));
+            spans.push(Span::styled(" c devices · C local ", Style::default().fg(DIM).remove_modifier(Modifier::BOLD)));
+        }
+        None => {
+            spans.push(Span::styled("on this computer ", Style::default().fg(DIM).remove_modifier(Modifier::BOLD)));
+            if let Some(id) = app.remote.active_device() {
+                let playing = app.remote.state().is_some_and(|s| s.is_playing);
+                let what = if playing { "playing" } else { "active" };
+                spans.push(Span::styled(format!("· {} {what} (c to control) ", app.remote.device_name(id)), Style::default().fg(FAINT).remove_modifier(Modifier::BOLD)));
+            }
+        }
+    }
+    Line::from(spans)
+}
+
+fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.picker else { return };
+    let entries = app.picker_entries();
+    let w = area.width.saturating_sub(8).min(72);
+    let h = (entries.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let rect = Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
+    f.render_widget(Clear, rect);
+    let b = block(" Playback keys control (Enter pick · Esc close) ", true);
+    let inner = b.inner(rect);
+    f.render_widget(b, rect);
+    let target = app.remote.target();
+    let buf = f.buffer_mut();
+    let tw = inner.width.saturating_sub(2);
+    for (i, e) in entries.iter().enumerate().take(inner.height.saturating_sub(1) as usize) {
+        let y = inner.y + i as u16;
+        let (text, current, enabled) = match e {
+            PickerEntry::Local => ("This computer (local playback)".to_string(), target == Target::Local, true),
+            PickerEntry::Device { id, name, kind, active } => {
+                let state = if *active { if app.remote.state().is_some_and(|s| s.is_playing) { "playing" } else { "active" } } else { "idle" };
+                (format!("{name} ({kind}) · {state}"), target == Target::Device(id.clone()), *active)
+            }
+            PickerEntry::Jam => {
+                let j = app.remote.jam();
+                let host = j.map(|j| j.host_name.clone()).unwrap_or_default();
+                let n = j.map_or(0, |j| j.members.len());
+                (format!("Jam · {host}'s ({n} members)"), matches!(target, Target::Jam(_)), true)
+            }
+            PickerEntry::LeaveJam => ("Leave the Jam (this account leaves it)".to_string(), false, true),
+            PickerEntry::JoinJam => ("Join a Jam… (paste an invite link)".to_string(), false, true),
+        };
+        let selected = i == p.sel;
+        let mut style = if enabled { Style::default() } else { Style::default().fg(FAINT) };
+        if selected {
+            style = style.bg(SEL_FOCUSED);
+            buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::default().bg(SEL_FOCUSED));
+        }
+        let marker = if current { "▶ " } else { "  " };
+        let x = put(buf, inner.x + 1, y, marker, 2, Style::default().fg(REMOTE));
+        put(buf, x, y, &text, tw.saturating_sub(2), style);
+    }
+    if let Some(st) = &p.jam_status {
+        put(buf, inner.x + 1, inner.bottom().saturating_sub(1), st, tw, Style::default().fg(DIM));
     }
 }
 
@@ -562,7 +644,11 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
     let rx = put_right(buf, area.right().saturating_sub(1), area.y, &right, Style::default().fg(FAINT));
     let w = rx.saturating_sub(area.x + 2);
     let pending = app.keymap.pending();
-    if let Some(n) = &app.notice {
+    if app.input == Some(Input::JamInvite) {
+        // Above notices: the pasted link must stay visible while typing.
+        let text = format!("Jam invite link: {}█  (Enter join as a remote · Esc cancel)", app.invite_text);
+        put(buf, area.x + 1, area.y, &text, w, Style::default().fg(Color::Gray));
+    } else if let Some(n) = &app.notice {
         put(buf, area.x + 1, area.y, &n.text, w, Style::default().fg(if n.error { ERROR } else { Color::Gray }));
     } else if !pending.is_empty() {
         put(buf, area.x + 1, area.y, &format!("{}…", format_keys(pending)), w, Style::default().fg(Color::Gray));
@@ -570,6 +656,7 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
         let hint = match mode {
             Input::Search => "typing: Enter search · Esc/↓ results · Ctrl+h/j/k/l move focus",
             Input::Filter => "filter: Enter keep · Esc clear",
+            Input::JamInvite => unreachable!("drawn above"),
         };
         put(buf, area.x + 1, area.y, hint, w, Style::default().fg(DIM));
     } else if let Some(e) = &app.connect_error {

@@ -10,6 +10,7 @@ pub mod models;
 pub mod paths;
 pub mod player;
 pub mod queue;
+pub mod remote;
 pub mod spotify;
 pub mod store;
 pub mod tui;
