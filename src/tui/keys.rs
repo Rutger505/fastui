@@ -255,7 +255,7 @@ actions! {
     Filter "filter" "Filter the current list" ["f"];
     PlayPause "play_pause" "Play/pause" ["<Space>"];
     Next "next" "Next track" ["n"];
-    Previous "previous" "Previous track (restart after 3 s)" ["p"];
+    Previous "previous" "Previous track" ["p"];
     SeekBack "seek_back" "Seek back 5 s" ["<lt>", ","];
     SeekForward "seek_forward" "Seek forward 5 s" [">", "."];
     VolumeUp "volume_up" "Volume up" ["+", "="];

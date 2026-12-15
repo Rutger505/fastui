@@ -25,7 +25,6 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::models::Track;
-use crate::queue::PREVIOUS_RESTARTS_AFTER_MS;
 use crate::spotify::Spotify;
 
 /// Upcoming remote tracks whose metadata is fetched (titles, covers).
@@ -608,9 +607,7 @@ impl Remote {
             }
             Action::Previous => {
                 if let Some(s) = s {
-                    if pos <= PREVIOUS_RESTARTS_AFTER_MS
-                        && let Some(i) = s.prev_tracks.iter().rposition(playable)
-                    {
+                    if let Some(i) = s.prev_tracks.iter().rposition(playable) {
                         let prev = s.prev_tracks.remove(i);
                         if let Some(cur) = s.track.replace(prev) {
                             s.next_tracks.insert(0, cur);
@@ -618,7 +615,8 @@ impl Remote {
                     }
                     (s.position_ms, s.position_at_ms) = (0, now);
                 }
-                (vec![RemoteCommand::SkipPrev], "previous".into())
+                // Spotify clients restart the track on skip_prev once it played a few seconds.
+                (vec![RemoteCommand::SeekTo { position_ms: 0 }, RemoteCommand::SkipPrev], "previous".into())
             }
             Action::SeekBy(d) => {
                 let s = s.ok_or("nothing playing there")?;
@@ -1218,6 +1216,18 @@ mod tests {
         assert_eq!(extrapolate(&s, 0), 10_000, "clock behind: no negative time");
         let paused = RemoteState { is_playing: false, ..s };
         assert_eq!(extrapolate(&paused, 1_002_500), 10_000);
+    }
+
+    #[test]
+    fn previous_goes_back_even_late_in_the_track() {
+        let mut r = Remote::new(None);
+        r.on_state(state(1, Some("phone"), true), IDLE);
+        let out = r.command(Action::Previous, 1_050_000).unwrap();
+        assert!(matches!(out.cmds[..], [RemoteCommand::SeekTo { position_ms: 0 }, RemoteCommand::SkipPrev]));
+        let s = r.state().unwrap();
+        assert_eq!(s.track.as_ref().unwrap().uri, "spotify:track:p2");
+        assert_eq!(s.next_tracks[0].uri, "spotify:track:cur");
+        assert_eq!(r.position(1_050_000), 0);
     }
 
     #[test]
