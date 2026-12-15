@@ -268,6 +268,8 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
     let playing_id = app.current_track().map(|t| t.id.as_str());
     // Every row there is liked: no hearts.
     let show_liked = page.kind != PageKind::Tab(Tab::Liked);
+    // Album pages: every row has the same album.
+    let show_album = !matches!(&page.kind, PageKind::Context(i) if matches!(i.context, ContextRef::Album(_)));
     let mut y = area.y;
     for vi in first..page.view.len() {
         let item = &page.items[page.view[vi]];
@@ -287,7 +289,7 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
             Item::Track { track, role, note } => {
                 let playing = playing_id == Some(track.id.as_str()) && !matches!(role, TrackRole::Queued(_) | TrackRole::Upcoming(_));
                 let liked = show_liked && app.liked.contains(&track.id);
-                draw_track_row(f, img, row, track, selected, focused, playing, liked, *note);
+                draw_track_row(f, img, row, track, RowFlags { selected, focused, playing, liked, album: show_album }, *note);
             }
             Item::Context { info, played_at } => {
                 let cover = Cover { url: info.image_url.as_deref(), liked: info.context == ContextRef::Liked };
@@ -358,8 +360,16 @@ fn draw_cover(f: &mut Frame, img: &mut Images, rect: Rect, cover: Cover<'_>, siz
     buf.set_stringn(rect.x + rect.width.saturating_sub(1) / 2, cy, glyph, 1, Style::default().fg(fg).bg(bg));
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_track_row(f: &mut Frame, img: &mut Images, row: Rect, t: &Track, selected: bool, focused: bool, playing: bool, liked: bool, note: Option<&str>) {
+struct RowFlags {
+    selected: bool,
+    focused: bool,
+    playing: bool,
+    liked: bool,
+    album: bool,
+}
+
+fn draw_track_row(f: &mut Frame, img: &mut Images, row: Rect, t: &Track, flags: RowFlags, note: Option<&str>) {
+    let RowFlags { selected, focused, playing, liked, album } = flags;
     let text = draw_row_base(f, img, row, Cover { url: t.image_url.as_deref(), liked: false }, selected, focused);
     let buf = f.buffer_mut();
     let y = row.y;
@@ -367,7 +377,7 @@ fn draw_track_row(f: &mut Frame, img: &mut Images, row: Rect, t: &Track, selecte
     let right = put_right(buf, text.right().saturating_sub(1), y, &dur, Style::default().fg(DIM));
     let mut avail = right.saturating_sub(text.x + 1);
     // Wide: album as a column on the first line.
-    if text.width >= 70 {
+    if album && text.width >= 70 {
         let album_w = text.width * 30 / 100;
         let ax = right.saturating_sub(album_w + 2);
         put(buf, ax, y, &t.album, album_w, Style::default().fg(DIM));
@@ -385,7 +395,7 @@ fn draw_track_row(f: &mut Frame, img: &mut Images, row: Rect, t: &Track, selecte
         put(buf, end + 1, y, "♥", 1, Style::default().fg(ACCENT));
     }
     let mut second = t.artists.clone();
-    if text.width < 70 && !t.album.is_empty() {
+    if album && text.width < 70 && !t.album.is_empty() {
         second.push_str(" · ");
         second.push_str(&t.album);
     }

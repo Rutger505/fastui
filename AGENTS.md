@@ -17,10 +17,12 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 - `src/player/`: `mod.rs` API (`Player`, `PlayRequest`, `PlayerEvent`, `Status`), `engine.rs` thread (decode, gapless append, position, events), `decoder.rs` symphonia over `TrackStream`, `output.rs` buffer + cpal/null sink, `prefetch.rs`.
 - `src/queue.rs` pure queue model; `src/controller.rs` queue ↔ player ↔ service glue; `src/history.rs` history/played contexts/shuffle per context.
 - `src/spotify.rs` service (cache-first snapshots, login); `src/covers.rs`; `src/models.rs` serde models converted from core records.
+- `src/tui/`: `mod.rs` startup + event loop, `app.rs` state/keys → actions/loading, `pages.rs` page items + selection/scroll/filter, `ui.rs` drawing, `images.rs` cover cache, `keys.rs` keymap + `[keys]`, `focus.rs` spatial pane moves, `term.rs` terminal/stderr/alsa.
 - `build.rs` embeds the git commit (`FASTUI_COMMIT`, `--version`), for the later auto-update.
 
 ## Testing
 
+- TUI in tmux: `tmux new-session -d -s fastui-test -x 160 -y 45 'FASTUI_NULL_SINK=1 FASTUI_DATA_DIR=… ./target/debug/fastui'`, `send-keys`, `capture-pane -p`. Covers are halfblocks there. Leave ~0.3 s between `Escape` and the next key (legacy input reads Esc+key as Alt+key).
 - Headless: `fastui play <uri> --null-sink` (no sound card needed), `fastui recent`. `FASTUI_DATA_DIR`/`FASTUI_CACHE_DIR` = separate account/test dirs; `FASTUI_STDERR_LOG=1` = logs on stderr.
 - Never start/stop playback on Rutger's other devices; no Connect here.
 
@@ -32,5 +34,8 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 - Core records (`TrackInfo`, ...) aren't serde: convert to `models.rs` types for snapshots.
 - Cover ids: the core hands out the 640 px file id; other sizes of the same picture = same hash, different 16-hex prefix (`covers::SIZES`). Unknown prefixes (uploaded playlist covers, mosaics) only in their own size.
 - fastify-core `KeyStore::put` uses one tmp file per track: two concurrent first opens of the same uncached track (preload + prefetch) race, one gets ENOENT. Controller never prefetches the preloaded track; the loader retries an `Other` error once. Proper fix belongs in the core.
-- alsa-lib prints its own errors to stderr (no device, bad PCM): silence its error handler before the TUI takes the terminal.
+- alsa-lib prints its own errors to stderr (no device, bad PCM): `term::enter` silences its handler and points fd 2 at `<state>/stderr.log` while the TUI runs.
+- ratatui-image's terminal query reads stdin: only before `EventStream` starts. It runs after the first frame (text first) with a 500 ms timeout (detached tmux never answers).
+- Kitty covers are unicode placeholders whose fg colour encodes the image id: never restyle cover cells (selection bg goes on the text area only).
+- Recently played from Spotify has no artists (the core drops them): Home shows artists only when played in fastui.
 - Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot).

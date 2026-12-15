@@ -360,7 +360,8 @@ pub fn build(kind: &PageKind, data: &Data) -> (Vec<Item>, Vec<Track>, Option<Con
         Data::Artists(list) => (ctx_rows(list.iter().map(Artist::info).collect()), vec![], None, format!("{} artists", list.len())),
         Data::Album(page) => {
             let a = &page.album;
-            let mut sub = format!("{} · {}", if a.album_type.is_empty() { "album" } else { &a.album_type }, a.artists);
+            let kind = if a.album_type.is_empty() { "Album".to_string() } else { capitalize(&a.album_type) };
+            let mut sub = format!("{kind} · {}", a.artists);
             if let Some(y) = a.year {
                 sub.push_str(&format!(" · {y}"));
             }
@@ -393,7 +394,8 @@ pub fn build(kind: &PageKind, data: &Data) -> (Vec<Item>, Vec<Track>, Option<Con
                 items.push(Item::Header("Fans also like".into()));
                 items.extend(ctx_rows(p.related.iter().map(Artist::info).collect()));
             }
-            let ctx = Some(page_ctx.unwrap_or_else(|| p.artist.info()));
+            // Opened from a track row: no image yet; the page has it (Home shows it later).
+            let ctx = page_ctx.map(|c| ContextInfo { image_url: c.image_url.or(p.artist.image_url.clone()), ..c }).or(Some(p.artist.info()));
             (items, p.top_tracks.clone(), ctx, "Artist".into())
         }
         Data::Search(r) => {
