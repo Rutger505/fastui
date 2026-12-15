@@ -30,7 +30,7 @@ pub enum Msg {
     Loaded { key: DataKey, result: Result<Data, String>, from_cache: bool, ms: u64 },
     Cover { key: ImgKey, result: Result<Protocol, String>, ms: u64 },
     /// Tracks of a context resolved: play them.
-    Play { info: Option<ContextInfo>, tracks: Vec<Track>, start: usize },
+    Play { info: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize> },
     PlayFailed(String),
     Lyrics { track_id: String, result: Result<Option<Lyrics>, String> },
     LikeDone { track: Track, liked: bool, result: Result<(), String> },
@@ -931,9 +931,9 @@ impl App {
                 let p = self.top();
                 let (info, tracks) = (p.play_ctx.clone(), p.tracks.clone());
                 if tracks.get(i).is_some_and(|t| t.id == track.id) {
-                    self.play(info, tracks, i);
+                    self.play(info, tracks, Some(i));
                 } else {
-                    self.play(None, vec![track], 0);
+                    self.play(None, vec![track], Some(0));
                 }
             }
             TrackRole::Current => ctl.player().seek(0, "key"),
@@ -943,7 +943,7 @@ impl App {
         self.refresh_queue_page();
     }
 
-    fn play(&mut self, info: Option<ContextInfo>, tracks: Vec<Track>, start: usize) {
+    fn play(&mut self, info: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize>) {
         let Some(ctl) = &mut self.ctl else {
             self.notify("player not ready".into(), true);
             return;
@@ -962,7 +962,8 @@ impl App {
         self.refresh_queue_page();
     }
 
-    /// P: a track plays like Enter; a playlist/album/artist plays from its first track.
+    /// P: a track plays like Enter; a playlist/album/artist plays from its first track (a random
+    /// one when the context shuffles).
     fn play_selected(&mut self) {
         let info = match self.focus {
             Pane::Library => self.library_info(self.lib_sel),
@@ -982,13 +983,13 @@ impl App {
 
     fn play_context_info(&mut self, info: ContextInfo) {
         if let Some(tracks) = self.loaded_tracks(&info.context) {
-            return self.play(Some(info), tracks, 0);
+            return self.play(Some(info), tracks, None);
         }
         self.notify(format!("loading {}…", info.title), false);
         let (sp, tx) = (self.sp.clone(), self.tx.clone());
         tokio::spawn(async move {
             let msg = match sp.context_tracks(&info.context).await {
-                Ok(tracks) => Msg::Play { info: Some(info), tracks, start: 0 },
+                Ok(tracks) => Msg::Play { info: Some(info), tracks, start: None },
                 Err(e) => Msg::PlayFailed(format!("{}: {e:#}", info.title)),
             };
             let _ = tx.send(msg);

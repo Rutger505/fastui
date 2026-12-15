@@ -69,11 +69,12 @@ impl Controller {
         &self.player
     }
 
-    /// Play `tracks` as `context` from `start`, in the context's remembered shuffle mode.
-    pub fn play_context(&mut self, context: Option<ContextInfo>, tracks: Vec<Track>, start: usize, source: &'static str) {
+    /// Play `tracks` as `context` from `start` (None: the whole context, random start when
+    /// shuffling), in the context's remembered shuffle mode.
+    pub fn play_context(&mut self, context: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize>, source: &'static str) {
         let shuffle = context.as_ref().is_some_and(|c| self.shuffle.get(&c.context.key()));
         if let Some(c) = &context {
-            info!("play context {} ({} tracks) from {start} ({source})", c.context.key(), tracks.len());
+            info!("play context {} ({} tracks) from {start:?} ({source})", c.context.key(), tracks.len());
             self.spotify.played.record(c);
         }
         self.autoplay_in_flight = None;
