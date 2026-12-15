@@ -1252,7 +1252,12 @@ impl App {
             }
             RemoteMsg::Jam { cause, result } => {
                 if let Some(p) = &mut self.picker {
-                    p.jam_status = result.as_ref().err().map(|e| format!("Jam: {e}"));
+                    p.jam_status = Some(match &result {
+                        Ok(None) => "not in a Jam".into(),
+                        Ok(Some(_)) => String::new(),
+                        Err(e) => format!("Jam: {e}"),
+                    })
+                    .filter(|s| !s.is_empty());
                 }
                 match result {
                     Ok(j) => {
