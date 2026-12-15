@@ -33,13 +33,30 @@ pub struct Config {
 pub struct ConnectConfig {
     /// Listed as a Connect device (computer) other clients can play on while the TUI runs.
     pub enabled: bool,
-    /// Name in other devices' pickers.
+    /// Name in other devices' pickers; default "fastui (<hostname>)".
     pub name: String,
 }
 
 impl Default for ConnectConfig {
     fn default() -> Self {
-        Self { enabled: true, name: "fastui".into() }
+        Self { enabled: true, name: default_device_name(read_hostname().as_deref()) }
+    }
+}
+
+fn read_hostname() -> Option<String> {
+    match std::fs::read_to_string("/proc/sys/kernel/hostname") {
+        Ok(h) => Some(h),
+        Err(e) => {
+            tracing::warn!("reading hostname for the Connect device name failed, using \"fastui\": {e:#}");
+            None
+        }
+    }
+}
+
+fn default_device_name(hostname: Option<&str>) -> String {
+    match hostname.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => format!("fastui ({h})"),
+        None => "fastui".into(),
     }
 }
 
@@ -98,7 +115,15 @@ mod tests {
         assert!(c.normalisation);
         assert_eq!(c.volume, 100);
         assert!(c.connect.enabled);
-        assert_eq!(c.connect.name, "fastui");
+        assert_eq!(c.connect.name, ConnectConfig::default().name);
+        assert!(c.connect.name.starts_with("fastui"));
+    }
+
+    #[test]
+    fn default_device_name_has_hostname() {
+        assert_eq!(default_device_name(Some("laptop\n")), "fastui (laptop)");
+        assert_eq!(default_device_name(Some("  ")), "fastui");
+        assert_eq!(default_device_name(None), "fastui");
     }
 
     #[test]
