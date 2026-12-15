@@ -262,6 +262,111 @@ mod tests {
         assert_eq!(app.top().selected_key().as_deref(), Some("c:album_a1"));
     }
 
+    fn remote_state() -> fastify_core::RemoteState {
+        use fastify_core::{RemoteDevice, RemoteState, RemoteTrack};
+        let rt = |id: &str, provider: &str| RemoteTrack { uri: format!("spotify:track:{id}"), provider: provider.into(), ..Default::default() };
+        RemoteState {
+            version: 1,
+            ready: true,
+            devices: vec![RemoteDevice { id: "phone".into(), name: "Pixel 9".into(), kind: "smartphone".into(), volume: 32_768, volume_steps: 16, can_play: true }],
+            active_device_id: Some("phone".into()),
+            track: Some(rt("cur", "context")),
+            is_playing: true,
+            position_at_ms: crate::remote::now_ms(),
+            duration_ms: 200_000,
+            next_tracks: vec![rt("q1", "queue"), rt("n1", "context")],
+            ..Default::default()
+        }
+    }
+
+    fn track(id: &str, title: &str) -> crate::models::Track {
+        crate::models::Track { id: id.into(), title: title.into(), artists: "Deftones".into(), album: "White Pony".into(), album_id: None, image_url: None, duration_ms: 200_000, artist_refs: vec![] }
+    }
+
+    #[tokio::test]
+    async fn remote_device_indicator_queue_and_routing() {
+        use crate::remote::{Route, Target};
+        use fastify_core::RemoteCommand;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let (commander, mut sent) = crate::remote::Commander::capture();
+        app.commander = Some(commander);
+        let mut t = Terminal::new(TestBackend::new(140, 36)).unwrap();
+
+        app.on_msg(Msg::Remote(crate::remote::RemoteMsg::State(Box::new(remote_state()))), &mut images);
+        assert_eq!(app.remote.target(), Target::Device("phone".into()), "phone plays, local idle: attach");
+        let ids = vec!["cur".to_string(), "q1".into(), "n1".into()];
+        let tracks = vec![track("cur", "Change"), track("q1", "Digital Bath"), track("n1", "Passenger")];
+        app.on_msg(Msg::Remote(crate::remote::RemoteMsg::Meta { ids, result: Ok(tracks) }), &mut images);
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        for want in ["Now Playing ⇄ on Pixel 9", "c devices · C local", "Change", "▶ playing", "vol 50%"] {
+            assert!(s.contains(want), "missing {want:?} in\n{s}");
+        }
+
+        app.on_key(key('8'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        for want in ["Now playing on Pixel 9", "Next in queue", "Digital Bath", "Next up", "Passenger", "1 queued · 1 up next"] {
+            assert!(s.contains(want), "missing {want:?} in\n{s}");
+        }
+
+        // n goes to the phone, optimistic: Digital Bath plays at once.
+        app.on_key(key('n'));
+        let out = sent.try_recv().unwrap();
+        assert_eq!(out.route, Route::Device("phone".into()));
+        assert!(matches!(out.cmds[..], [RemoteCommand::SkipNext]));
+        assert_eq!(app.current_track().unwrap().title, "Digital Bath");
+
+        // C: back to local; keys don't reach the phone any more.
+        app.on_key(key('C'));
+        assert_eq!(app.remote.target(), Target::Local);
+        app.on_key(key('n'));
+        assert!(sent.try_recv().is_err(), "local next must not go to the phone");
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("Now Playing on this computer · Pixel 9 playing (c to control)"), "{s}");
+
+        // c: picker; the phone is the second entry.
+        app.on_key(key('c'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        for want in ["Playback keys control", "▶ This computer (local playback)", "Pixel 9 (smartphone) · playing", "Join a Jam… (paste an invite link)"] {
+            assert!(s.contains(want), "missing {want:?} in\n{s}");
+        }
+        app.on_key(key('j'));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.picker.is_none());
+        assert_eq!(app.remote.target(), Target::Device("phone".into()));
+        // a on the selected Queue row queues it on the phone.
+        let selected = app.top().selected_key();
+        app.on_key(key('a'));
+        let out = sent.try_recv().unwrap();
+        assert_eq!(out.route, Route::Device("phone".into()));
+        match &out.cmds[..] {
+            [RemoteCommand::AddToQueue { track_id }] => assert!(selected.unwrap().contains(track_id.as_str())),
+            c => panic!("{c:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn jam_invite_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        app.on_key(key('J'));
+        assert_eq!(app.input, Some(app::Input::JamInvite));
+        for c in "https://spotify.link/x q".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("Jam invite link: https://spotify.link/x q█"));
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input, None);
+        assert!(app.invite_text.is_empty());
+        assert!(!app.quit, "q was text");
+    }
+
     #[tokio::test]
     async fn focus_moves_out_of_the_search_input() {
         let dir = tempfile::tempdir().unwrap();
