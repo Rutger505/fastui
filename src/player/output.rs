@@ -237,13 +237,32 @@ fn pick_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig> {
     Ok(def)
 }
 
-fn build_stream(device: &cpal::Device, config: &cpal::SupportedStreamConfig, buf: Arc<Buffer>, invalid: Arc<AtomicBool>) -> Result<cpal::Stream> {
+/// Error state shared between the stream's error callback and the audio thread.
+#[derive(Default)]
+struct Health {
+    /// Set by the error callback: the stream must be rebuilt.
+    invalid: AtomicBool,
+    /// Errors since the last rebuild; only the first one is logged (cpal's ALSA loop can report
+    /// the same error thousands of times per second, e.g. POLLERR after a device vanished).
+    errors: AtomicU64,
+}
+
+/// Build and start a stream. Must run on the audio thread: the error callback unparks it.
+fn build_stream(device: &cpal::Device, config: &cpal::SupportedStreamConfig, buf: Arc<Buffer>, health: Arc<Health>) -> Result<cpal::Stream> {
     let cfg: cpal::StreamConfig = config.config();
+    let audio_thread = std::thread::current();
     let err_fn = move |e: cpal::StreamError| {
-        if matches!(e, cpal::StreamError::StreamInvalidated | cpal::StreamError::DeviceNotAvailable) {
-            invalid.store(true, Ordering::Release);
+        if matches!(e, cpal::StreamError::BufferUnderrun) {
+            debug!("audio output underrun");
+            return;
         }
-        warn!("audio output error: {e}");
+        // Any other error (POLLERR, device gone, invalidated) leaves cpal's stream unusable or
+        // spinning: rebuild it.
+        if health.errors.fetch_add(1, Ordering::AcqRel) == 0 {
+            warn!("audio output error, rebuilding the stream: {e}");
+        }
+        health.invalid.store(true, Ordering::Release);
+        audio_thread.unpark();
     };
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_output_stream(&cfg, move |out: &mut [f32], _| buf.fill(out), err_fn, None),
@@ -269,6 +288,11 @@ fn build_stream(device: &cpal::Device, config: &cpal::SupportedStreamConfig, buf
     Ok(stream)
 }
 
+/// A rebuilt stream that fails again within this time counts as still broken (backoff grows).
+const REBUILD_HEALTHY: Duration = Duration::from_secs(10);
+const REBUILD_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const REBUILD_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
 fn start_cpal() -> Result<(Arc<Buffer>, Output)> {
     let host = cpal::default_host();
     let device = host.default_output_device().context("no default audio output device")?;
@@ -276,14 +300,14 @@ fn start_cpal() -> Result<(Arc<Buffer>, Output)> {
     let name = device.description().map(|d| d.name().to_string()).unwrap_or_else(|e| format!("<{e}>"));
     let buf = Buffer::new(config.sample_rate());
     let stop = Arc::new(AtomicBool::new(false));
-    let invalid = Arc::new(AtomicBool::new(false));
+    let health = Arc::new(Health::default());
     // cpal::Stream isn't Send on every backend: build and keep it on its own thread.
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
     let (b, s) = (buf.clone(), stop.clone());
     let thread = std::thread::Builder::new()
         .name("fastui-audio".into())
         .spawn(move || {
-            let mut stream = match build_stream(&device, &config, b.clone(), invalid.clone()) {
+            let mut stream = match build_stream(&device, &config, b.clone(), health.clone()) {
                 Ok(st) => {
                     let _ = ready_tx.send(Ok(()));
                     Some(st)
@@ -293,25 +317,50 @@ fn start_cpal() -> Result<(Arc<Buffer>, Output)> {
                     return;
                 }
             };
+            let mut backoff = Duration::ZERO;
+            let mut last_rebuild: Option<Instant> = None;
             while !s.load(Ordering::Acquire) {
                 std::thread::park_timeout(Duration::from_millis(500));
-                if invalid.swap(false, Ordering::AcqRel) {
-                    // Device gone or changed (e.g. PipeWire restart): rebuild on the default device.
-                    drop(stream.take());
-                    let rebuilt = cpal::default_host()
-                        .default_output_device()
-                        .context("no default audio output device")
-                        .and_then(|d| build_stream(&d, &config, b.clone(), invalid.clone()));
-                    match rebuilt {
-                        Ok(st) => {
-                            info!("audio output rebuilt after a device error");
-                            stream = Some(st);
+                if !health.invalid.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                // Device gone or changed (PipeWire restart, suspend, unplugged): rebuild on the
+                // default device. Back off while rebuilt streams keep failing right away.
+                drop(stream.take());
+                backoff = match last_rebuild {
+                    Some(t) if t.elapsed() < REBUILD_HEALTHY => (backoff * 2).clamp(REBUILD_BACKOFF_MIN, REBUILD_BACKOFF_MAX),
+                    _ => Duration::ZERO,
+                };
+                if !backoff.is_zero() {
+                    debug!("audio output failing repeatedly, waiting {backoff:?} before rebuilding");
+                    let until = Instant::now() + backoff;
+                    while !s.load(Ordering::Acquire) {
+                        match until.checked_duration_since(Instant::now()) {
+                            Some(wait) => std::thread::park_timeout(wait),
+                            None => break,
                         }
-                        Err(e) => {
-                            warn!("rebuilding audio output failed, retrying: {e:#}");
-                            invalid.store(true, Ordering::Release);
-                            std::thread::park_timeout(Duration::from_secs(2));
-                        }
+                    }
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                last_rebuild = Some(Instant::now());
+                let errors = health.errors.swap(0, Ordering::AcqRel);
+                if errors > 1 {
+                    debug!("audio output: {} more errors suppressed before the rebuild", errors - 1);
+                }
+                let rebuilt = cpal::default_host()
+                    .default_output_device()
+                    .context("no default audio output device")
+                    .and_then(|d| build_stream(&d, &config, b.clone(), health.clone()));
+                match rebuilt {
+                    Ok(st) => {
+                        info!("audio output rebuilt after a device error");
+                        stream = Some(st);
+                    }
+                    Err(e) => {
+                        warn!("rebuilding audio output failed, retrying: {e:#}");
+                        health.invalid.store(true, Ordering::Release);
                     }
                 }
             }

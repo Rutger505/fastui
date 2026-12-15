@@ -36,6 +36,7 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 - Core records (`TrackInfo`, ...) aren't serde: convert to `models.rs` types for snapshots.
 - Cover ids: the core hands out the 640 px file id; other sizes of the same picture = same hash, different 16-hex prefix (`covers::SIZES`). Unknown prefixes (uploaded playlist covers, mosaics) only in their own size.
 - fastify-core `KeyStore::put` uses one tmp file per track: two concurrent first opens of the same uncached track (preload + prefetch) race, one gets ENOENT. Controller never prefetches the preloaded track; the loader retries an `Other` error once. Proper fix belongs in the core.
+- cpal 0.17 ALSA reports POLLERR (device gone/suspended) as `BackendSpecific` and keeps polling: thousands of errors/s. `output.rs` rebuilds on any non-underrun error, logs only the first, backs off.
 - alsa-lib prints its own errors to stderr (no device, bad PCM): `term::enter` silences its handler and points fd 2 at `<state>/stderr.log` while the TUI runs.
 - ratatui-image's terminal query reads stdin: only before `EventStream` starts. It runs after the first frame (text first) with a 500 ms timeout (detached tmux never answers).
 - Kitty covers are unicode placeholders whose fg colour encodes the image id: never restyle cover cells (selection bg goes on the text area only).
