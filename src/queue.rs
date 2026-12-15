@@ -187,6 +187,15 @@ impl Queue {
         self.pos.and_then(|p| self.order.get(p).copied())
     }
 
+    /// Index of the playing track in the context's tracks; None while a hand-queued or
+    /// autoplay track plays.
+    pub fn current_context_index(&self) -> Option<usize> {
+        if self.playing_queued.is_some() {
+            return None;
+        }
+        self.current_index().filter(|&i| i < self.autoplay_from)
+    }
+
     pub fn current(&self) -> Option<&Track> {
         self.playing_queued.as_ref().map(|e| &e.track).or_else(|| self.current_index().map(|i| &self.tracks[i]))
     }
@@ -690,6 +699,21 @@ mod tests {
         assert_eq!(q.current_origin(), Some(Origin::Autoplay));
         // Stale key: dropped.
         assert!(!q.append_autoplay(&req.key, vec![t("z")]));
+    }
+
+    #[test]
+    fn current_context_index_skips_queued_and_autoplay() {
+        let mut q = Queue::new();
+        assert_eq!(q.current_context_index(), None);
+        q.set_context(album(), tracks(&["a", "b", "a"]), Some(2), false);
+        assert_eq!(q.current_context_index(), Some(2));
+        q.add_to_queue(t("x"));
+        q.advance(Advance::User);
+        assert_eq!(q.current_context_index(), None, "hand-queued track playing");
+        let req = q.autoplay_request(None).unwrap();
+        assert!(q.append_autoplay(&req.key, vec![t("r1")]));
+        assert_eq!(id(q.advance(Advance::User)), Some("r1".into()));
+        assert_eq!(q.current_context_index(), None, "autoplay track playing");
     }
 
     #[test]

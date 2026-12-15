@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 use super::focus::{self, Dir, Pane};
 use super::images::ImgKey;
 use super::keys::{Action, Chord, Code, Feed, Keymap};
-use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, Tab, TrackRole};
+use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, Tab, TrackRole, Want};
 use crate::connect;
 use crate::controller::Controller;
 use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
@@ -688,9 +688,11 @@ impl App {
         }
     }
 
-    /// A new page with whatever data is there already; loads the rest.
-    fn make_page(&mut self, kind: PageKind) -> Page {
+    /// A new page with whatever data is there already; loads the rest. `want`: track to select
+    /// (id + context index) once the items are there, over the remembered selection.
+    fn make_page(&mut self, kind: PageKind, want: Option<Want>) -> Page {
         let mut page = Page::new(kind);
+        page.want = want;
         let key = match &page.kind {
             PageKind::Tab(Tab::Search) => (!self.search_query.is_empty()).then(|| DataKey::Search(self.search_query.clone())),
             _ => page.data_key(),
@@ -716,8 +718,12 @@ impl App {
     }
 
     pub fn switch_tab(&mut self, tab: Tab) {
+        self.switch_tab_to(tab, None);
+    }
+
+    fn switch_tab_to(&mut self, tab: Tab, want: Option<Want>) {
         self.remember(0);
-        let page = self.make_page(PageKind::Tab(tab));
+        let page = self.make_page(PageKind::Tab(tab), want);
         self.stack = vec![page];
         self.nav_sel = tab.index();
         self.focus = Pane::Main;
@@ -726,19 +732,23 @@ impl App {
         self.dirty = true;
     }
 
-    fn open_context(&mut self, info: ContextInfo, replace: bool) {
+    /// Open a context page (`want`: track to select, see `make_page`).
+    fn open_context(&mut self, info: ContextInfo, replace: bool, want: Option<Want>) {
+        if let Some((id, index)) = &want {
+            debug!("open {} at track {id} (context index {index:?})", info.context.key());
+        }
         if info.context == ContextRef::Liked {
-            self.switch_tab(Tab::Liked);
+            self.switch_tab_to(Tab::Liked, want);
             return;
         }
         if let ContextRef::Search(q) = &info.context {
             self.search_query = q.clone();
             self.search_text = q.clone();
-            self.switch_tab(Tab::Search);
+            self.switch_tab_to(Tab::Search, want);
             return;
         }
         debug!("open {}", info.context.key());
-        let page = self.make_page(PageKind::Context(info));
+        let page = self.make_page(PageKind::Context(info), want);
         if replace {
             self.remember(0);
             self.stack = vec![page];
@@ -773,7 +783,7 @@ impl App {
         if self.top().kind == PageKind::NowPlaying {
             self.back();
         } else {
-            let page = self.make_page(PageKind::NowPlaying);
+            let page = self.make_page(PageKind::NowPlaying, None);
             self.stack.push(page);
             self.focus = Pane::Main;
         }
@@ -1013,7 +1023,10 @@ impl App {
             GoAlbum => self.go_album(),
             GoArtist => self.go_artist(),
             GoContext => match self.playing_context() {
-                Some(info) => self.open_context(info, false),
+                Some(info) => {
+                    let want = self.playing_want();
+                    self.open_context(info, false, want);
+                }
                 None => self.notify("not playing from a playlist/album".into(), false),
             },
             Refresh => self.refresh(),
@@ -1086,13 +1099,13 @@ impl App {
             Pane::Library => {
                 self.last_side = Pane::Library;
                 let info = self.library_info(self.lib_sel);
-                self.open_context(info, true);
+                self.open_context(info, true, None);
             }
             Pane::Player => self.toggle_now_playing(),
             Pane::Main => {
                 let Some(item) = self.top().selected().cloned() else { return };
                 match item {
-                    Item::Context { info, .. } => self.open_context(info, false),
+                    Item::Context { info, .. } => self.open_context(info, false, None),
                     Item::Track { .. } if open => self.go_album(),
                     Item::Track { track, role, .. } => self.play_track(track, role),
                     _ => {}
@@ -1126,7 +1139,7 @@ impl App {
                     subtitle: format!("Album · {}", t.artists),
                     image_url: t.image_url.clone(),
                 };
-                self.open_context(info, false);
+                self.open_context(info, false, Some((t.id.clone(), None)));
             }
             None => self.notify(format!("no album id for {}", t.title), true),
         }
@@ -1137,7 +1150,7 @@ impl App {
         match t.artist_refs.first() {
             Some(a) => {
                 let info = ContextInfo { context: ContextRef::Artist(a.id.clone()), title: a.name.clone(), subtitle: "Artist".into(), image_url: None };
-                self.open_context(info, false);
+                self.open_context(info, false, None);
             }
             None => self.notify(format!("no artist id for {}", t.title), true),
         }
@@ -1296,6 +1309,14 @@ impl App {
                 self.notify(e, false);
             }
         }
+    }
+
+    /// The playing track as a selection target in its context page: the queue's context index
+    /// locally; remote state has no index, so the page picks the first row with the track.
+    fn playing_want(&self) -> Option<Want> {
+        let track = self.current_track()?;
+        let index = if self.remote.is_remote() { None } else { self.ctl.as_ref().and_then(|c| c.queue.current_context_index()) };
+        Some((track.id, index))
     }
 
     /// The playlist/album/artist the target plays from.

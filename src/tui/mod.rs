@@ -540,4 +540,40 @@ mod tests {
         assert_eq!(app.root_tab(), pages::Tab::Search);
         assert_eq!(app.input, Some(app::Input::Search));
     }
+
+    #[tokio::test]
+    async fn go_context_selects_the_playing_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut state = remote_state();
+        state.context_uri = Some("spotify:playlist:p1".into());
+        app.on_msg(Msg::Remote(crate::remote::RemoteMsg::State(Box::new(state))), &mut images);
+        let ids = vec!["cur".to_string(), "q1".into(), "n1".into()];
+        let meta = vec![track("cur", "Change"), track("q1", "Digital Bath"), track("n1", "Passenger")];
+        app.on_msg(Msg::Remote(crate::remote::RemoteMsg::Meta { ids, result: Ok(meta) }), &mut images);
+        let playlist = || Data::Tracks(vec![track("n1", "Passenger"), track("x", "Knife Prty"), track("cur", "Change"), track("cur", "Change")]);
+        let gp = |app: &mut App| {
+            app.on_key(key('g'));
+            app.on_key(key('p'));
+        };
+
+        // Data already there: selected right away (remote has no index: first occurrence).
+        app.data.insert(DataKey::Playlist("p1".into()), playlist());
+        gp(&mut app);
+        assert!(matches!(app.top().kind, pages::PageKind::Context(_)));
+        assert_eq!(app.top().selected_key().as_deref(), Some("t:cur:2"));
+
+        // Again from the open page with another row selected: a new page, jumps back.
+        app.on_key(key('k'));
+        gp(&mut app);
+        assert_eq!(app.top().selected_key().as_deref(), Some("t:cur:2"));
+
+        // Data arrives after gp.
+        app.on_key(key('1'));
+        app.data.remove(&DataKey::Playlist("p1".into()));
+        gp(&mut app);
+        assert_eq!(app.top().selected_key(), None, "still loading");
+        app.on_msg(Msg::Loaded { key: DataKey::Playlist("p1".into()), result: Ok(playlist()), from_cache: true, ms: 0 }, &mut images);
+        assert_eq!(app.top().selected_key().as_deref(), Some("t:cur:2"));
+    }
 }
