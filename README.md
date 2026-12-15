@@ -130,7 +130,7 @@ covers = true                # covers in the TUI
 
 [connect]                    # Spotify Connect receiver (while the TUI runs)
 enabled = true
-name = "fastui"              # name in other devices' pickers
+name = "fastui (laptop)"     # name in other devices' pickers; default "fastui (<hostname>)"
 
 [keys]                       # action = [keys]; replaces that action's defaults
 next = ["n", "<C-n>"]
@@ -143,7 +143,7 @@ A key taken by an override is removed from the action that had it.
 ## Spotify Connect
 
 While the TUI runs, fastui is a Connect device (type computer, `[connect] name`, default
-"fastui"): phones/PCs list it, transfer or start playback on it and control it (pause/resume,
+"fastui (<hostname>)"): phones/PCs list it, transfer or start playback on it and control it (pause/resume,
 skip, previous, seek, shuffle/repeat, volume, queue edits). Playing in fastui itself makes it the
 account's active device (the other one stops); another device taking over pauses fastui; quitting
 unlists it. Controlling other devices from fastui isn't there yet.
