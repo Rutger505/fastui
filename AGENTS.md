@@ -1,0 +1,36 @@
+# fastui: agent notes
+
+Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep). Paths, config, architecture, logging: README. Rutger is the only user.
+
+## Rules
+
+- **Merge to main**: no PRs, never commit on `main` itself: branch in a worktree `../fastui-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push` with subject `Merge <branch>: <what changed, for users>`.
+- **License GPL-3.0** (LICENSE), like Fastify.
+- **Never the Web API** (api.spotify.com): always 429s for the desktop client id. Everything goes through the core (spclient, pathfinder, extended metadata).
+- **Core changes** go to Rutger505/fastify (`rust/core`, its own rules), never patched here. Then bump the `rev` of BOTH `fastify-core` and `[patch.crates-io] librespot-core` in Cargo.toml to the new fastify commit, `cargo update -p fastify-core -p librespot-core`, check `vergen` stays 9.0.6.
+- **Logging**: `tracing` to the file only while the TUI runs (never stderr then). State changes/external events `info` (one line, play/skip/seek with source), decisions/skips/timings `debug`, failures `warn`/`error` with `{e:#}` context, no silently swallowed errors (log why something is ignored). Never tokens, credentials, OAuth URLs.
+- **Check**: `cargo clippy --all-targets` clean, `cargo test`.
+- Text (UI, docs, commits) English.
+
+## Layout
+
+- `src/player/`: `mod.rs` API (`Player`, `PlayRequest`, `PlayerEvent`, `Status`), `engine.rs` thread (decode, gapless append, position, events), `decoder.rs` symphonia over `TrackStream`, `output.rs` buffer + cpal/null sink, `prefetch.rs`.
+- `src/queue.rs` pure queue model; `src/controller.rs` queue ↔ player ↔ service glue; `src/history.rs` history/played contexts/shuffle per context.
+- `src/spotify.rs` service (cache-first snapshots, login); `src/covers.rs`; `src/models.rs` serde models converted from core records.
+- `build.rs` embeds the git commit (`FASTUI_COMMIT`, `--version`), for the later auto-update.
+
+## Testing
+
+- Headless: `fastui play <uri> --null-sink` (no sound card needed), `fastui recent`. `FASTUI_DATA_DIR`/`FASTUI_CACHE_DIR` = separate account/test dirs; `FASTUI_STDERR_LOG=1` = logs on stderr.
+- Never start/stop playback on Rutger's other devices; no Connect here.
+
+## Pitfalls
+
+- `vergen` pinned to 9.0.6 in `Cargo.lock` (9.1 breaks librespot build.rs). Don't `cargo update` it; install with `--locked`.
+- `FastifyCore::open_track` blocks via `block_on` on the core's runtime: never call it on a tokio worker (panics). The engine calls it on its own loader threads.
+- The core logs through the `log` crate: bridged by tracing-subscriber's `tracing-log`; Linux has no core log sink otherwise.
+- Core records (`TrackInfo`, ...) aren't serde: convert to `models.rs` types for snapshots.
+- Cover ids: the core hands out the 640 px file id; other sizes of the same picture = same hash, different 16-hex prefix (`covers::SIZES`). Unknown prefixes (uploaded playlist covers, mosaics) only in their own size.
+- fastify-core `KeyStore::put` uses one tmp file per track: two concurrent first opens of the same uncached track (preload + prefetch) race, one gets ENOENT. Controller never prefetches the preloaded track; the loader retries an `Other` error once. Proper fix belongs in the core.
+- alsa-lib prints its own errors to stderr (no device, bad PCM): silence its error handler before the TUI takes the terminal.
+- Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot).
