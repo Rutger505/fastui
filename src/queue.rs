@@ -318,6 +318,11 @@ impl Queue {
         self.user.iter().map(|e| &e.track).chain(self.order[ctx.min(self.order.len())..].iter().map(|&i| &self.tracks[i])).take(n).collect()
     }
 
+    /// How many entries [`Self::upcoming`] would list without a limit.
+    pub fn upcoming_len(&self) -> usize {
+        self.user.len() + self.order.len() - self.context_from()
+    }
+
     /// [`Self::upcoming`] with uids and origins.
     pub fn upcoming_items(&self, n: usize) -> Vec<Item<'_>> {
         let queued = self.user.iter().map(|e| Item { track: &e.track, uid: e.uid, origin: Origin::Queued });
@@ -526,6 +531,30 @@ impl Queue {
         self.order.extend(start..self.tracks.len());
         true
     }
+
+    /// Internal invariants hold (a deserialised queue from disk: no panics later on bad indices).
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.tracks.len();
+        if self.uids.len() != n {
+            return Err(format!("{} uids for {n} tracks", self.uids.len()));
+        }
+        if self.autoplay_from > n {
+            return Err(format!("autoplay from {} beyond {n} tracks", self.autoplay_from));
+        }
+        let mut seen = vec![false; n];
+        for &i in &self.order {
+            if i >= n || std::mem::replace(&mut seen[i], true) {
+                return Err(format!("play order entry {i} out of range or repeated"));
+            }
+        }
+        if self.order.len() != n {
+            return Err(format!("play order has {} of {n} tracks", self.order.len()));
+        }
+        if self.pos.is_some_and(|p| p >= n) {
+            return Err(format!("position {:?} beyond {n} tracks", self.pos));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -721,5 +750,59 @@ mod tests {
         let req = q.autoplay_request(Some("rutger")).unwrap();
         assert_eq!(req.seed, "spotify:user:rutger:collection");
         assert!(q.append_autoplay(&req.key, vec![t("r")]));
+    }
+
+    fn items(q: &Queue) -> Vec<(String, Uid, Origin)> {
+        q.current_item().into_iter().chain(q.upcoming_items(100)).map(|i| (i.track.id.clone(), i.uid, i.origin)).collect()
+    }
+
+    #[test]
+    fn serde_roundtrip_keeps_order_uids_and_modes() {
+        let mut q = Queue::new();
+        q.set_context(album(), tracks(&["a", "b", "c"]), Some(1), true);
+        q.advance(Advance::User);
+        let req = q.autoplay_request(None).expect("one context track left: autoplay due");
+        assert!(q.append_autoplay(&req.key, vec![t("r")]));
+        q.set_repeat(Repeat::Track);
+        q.add_to_queue(t("q1"));
+        q.add_to_queue(t("q2"));
+        q.advance(Advance::User);
+        assert_eq!(q.current_origin(), Some(Origin::Queued));
+        assert!(items(&q).iter().any(|i| i.2 == Origin::Autoplay));
+        let json = serde_json::to_string(&q).unwrap();
+        let mut back: Queue = serde_json::from_str(&json).unwrap();
+        back.validate().unwrap();
+        assert_eq!(items(&back), items(&q));
+        assert_eq!(back.upcoming_len(), items(&q).len() - 1);
+        assert_eq!(id(back.current().cloned()), Some("q1".into()));
+        assert_eq!(back.user_queue().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["q2"]);
+        assert!(back.shuffle());
+        assert_eq!(back.repeat(), Repeat::Track);
+        assert_eq!(back.context().map(|c| c.context.key()), q.context().map(|c| c.context.key()));
+        // New entries never reuse a restored uid.
+        let max = items(&back).iter().map(|i| i.1).max().unwrap();
+        assert!(back.add_to_queue(t("q3")) > max);
+        // Playback continues the same way.
+        assert_eq!(id(back.advance(Advance::User)), id(q.advance(Advance::User)));
+    }
+
+    #[test]
+    fn validate_rejects_broken_queues() {
+        let mut q = Queue::new();
+        q.set_context(album(), tracks(&["a", "b", "c"]), Some(0), false);
+        q.validate().unwrap();
+        let mut bad = q.clone();
+        bad.order = vec![0, 0, 1];
+        assert!(bad.validate().is_err());
+        let mut bad = q.clone();
+        bad.uids.pop();
+        assert!(bad.validate().is_err());
+        let mut bad = q.clone();
+        bad.pos = Some(3);
+        assert!(bad.validate().is_err());
+        let mut bad = q;
+        bad.order.push(3);
+        assert!(bad.validate().is_err());
+        Queue::new().validate().unwrap();
     }
 }

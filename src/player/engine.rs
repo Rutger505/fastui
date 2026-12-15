@@ -251,11 +251,12 @@ impl Engine {
                 req_no
             }
         };
-        let duration_ms = req.duration_ms;
+        let (duration_ms, start_ms) = (req.duration_ms, req.start_ms);
         self.pending = Some((req_no, req));
         self.status.send_modify(|s| {
             s.state = PlayState::Loading;
             s.track_id = Some(id.clone());
+            s.position_ms = start_ms;
             s.duration_ms = duration_ms.unwrap_or(0);
         });
         self.emit(PlayerEvent::Loading { track_id: id });

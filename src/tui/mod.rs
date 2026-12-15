@@ -31,6 +31,7 @@ use crate::controller::Controller;
 use crate::history::ShuffleStore;
 use crate::paths::Paths;
 use crate::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
+use crate::resume;
 use crate::spotify::{self, Spotify};
 use app::{App, Msg};
 use images::Images;
@@ -86,6 +87,11 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
         Ok((player, events)) => {
             app.ctl = Some(Controller::new(sp.clone(), player, events, ShuffleStore::load(paths.shuffle_file())));
             debug!("player started in {} ms ({sink:?})", t.elapsed().as_millis());
+            // Before Connect lists us: the first published state is the restored (paused) one.
+            app.saver = Some(resume::Saver::new(paths.queue_file()));
+            if let Some(saved) = resume::load(&paths.queue_file()) {
+                app.restore_queue(saved);
+            }
         }
         Err(e) => {
             warn!("player failed to start: {e:#}");
@@ -148,6 +154,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
             app.on_msg(m, &mut images);
         }
         app.sync_connect();
+        app.save_queue(false);
         if app.quit {
             break;
         }
@@ -157,6 +164,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
         }
     }
     info!("quit");
+    app.save_queue(true);
     if let Some(r) = app.connect.take() {
         r.shutdown().await;
     }
@@ -456,6 +464,55 @@ mod tests {
 
         app.on_msg(Msg::Remote(RemoteMsg::JamPush { reason: "SESSION_DELETED".into() }), &mut images);
         assert_eq!(app.remote.target(), Target::Device("phone".into()));
+    }
+
+    #[tokio::test]
+    async fn restored_queue_starts_paused_and_stays_paused_when_it_cant_load() {
+        use crate::player::PlayState;
+        use crate::queue::{Queue, Repeat};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let opts = PlayerOptions { sink: SinkKind::Null, normalisation: None, volume: 50 };
+        let (player, events) = Player::start(app.sp.core().clone(), opts).unwrap();
+        app.ctl = Some(Controller::new(app.sp.clone(), player, events, ShuffleStore::load(dir.path().join("data/shuffle.json"))));
+        let path = dir.path().join("data/queue.json");
+        app.saver = Some(resume::Saver::new(path.clone()));
+        let mut q = Queue::new();
+        q.set_context(Some(ContextInfo::liked()), vec![track("t1", "Change"), track("t2", "Passenger"), track("t3", "Rx Queen")], Some(1), true);
+        q.add_to_queue(track("q1", "Digital Bath"));
+        q.set_repeat(Repeat::Context);
+        resume::save(&path, &q, 83_000).unwrap();
+
+        app.restore_queue(resume::load(&path).unwrap());
+        let mut t = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        for want in ["Passenger", "⏸ paused", "1:23", "Liked Songs"] {
+            assert!(s.contains(want), "missing {want:?} in\n{s}");
+        }
+        let ctl = app.ctl.as_ref().unwrap();
+        assert!(ctl.queue.shuffle() && ctl.queue.repeat() == Repeat::Context);
+        assert_eq!(ctl.queue.user_queue().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["q1"]);
+        assert!(ctl.starting_paused(), "Connect publishes it as paused: never activates");
+
+        // No credentials: the track can't open. It stays current and stopped, never plays.
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(20), app.ctl.as_mut().unwrap().recv()).await.expect("player event").expect("player alive");
+            app.on_player(&ev);
+            assert_ne!(app.status.state, PlayState::Playing, "{ev:?}");
+            app.save_queue(false);
+            if matches!(ev, PlayerEvent::Error { .. }) {
+                break;
+            }
+        }
+        let ctl = app.ctl.as_ref().unwrap();
+        assert_eq!(ctl.queue.current().unwrap().id, "t2");
+        assert!(ctl.is_stopped());
+        assert_eq!(ctl.resume_position(&app.status, 0), 83_000);
+        assert!(app.sp.history.recent().is_empty(), "restore isn't a new play");
+        app.save_queue(true);
+        let saved = resume::load(&path).unwrap();
+        assert_eq!((saved.queue.current().unwrap().id.as_str(), saved.position_ms), ("t2", 83_000));
     }
 
     #[tokio::test]

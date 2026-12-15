@@ -84,6 +84,9 @@ pub struct Inputs<'a> {
     pub queue: &'a Queue,
     /// `Controller::is_stopped`.
     pub stopped: bool,
+    /// `Controller::starting_paused`: loading the current track isn't playing (restored queue,
+    /// else Connect would activate and stop the device that does play).
+    pub starting_paused: bool,
     pub status: &'a Status,
     /// Interpolated position (valid when `status` is about the current track).
     pub position_ms: u64,
@@ -128,12 +131,12 @@ pub fn local_player(i: &Inputs) -> LocalPlayer {
                 match i.status.state {
                     PlayState::Playing => (true, false, i.position_ms),
                     PlayState::Paused => (false, false, i.position_ms),
-                    PlayState::Loading => (true, true, i.position_ms),
-                    PlayState::Stopped => (true, true, 0),
+                    PlayState::Loading => (!i.starting_paused, true, i.position_ms),
+                    PlayState::Stopped => (!i.starting_paused, true, 0),
                 }
             } else {
                 // The player hasn't caught up with the queue yet: a track start in flight.
-                (true, true, 0)
+                (!i.starting_paused, true, 0)
             };
             (playing, buffering, position, duration)
         }
@@ -523,14 +526,15 @@ impl Receiver {
     fn publish(&mut self, ctl: Option<&Controller>, view: &View, force: bool) -> (bool, bool) {
         let empty = Queue::new();
         let idle_status = Status::default();
-        let (queue, stopped, volume, status) = match ctl {
-            Some(c) => (&c.queue, c.is_stopped(), self.volume(c.player().volume()), view.status),
-            None => (&empty, true, volume_out(100), &idle_status),
+        let (queue, stopped, starting_paused, volume, status) = match ctl {
+            Some(c) => (&c.queue, c.is_stopped(), c.starting_paused(), self.volume(c.player().volume()), view.status),
+            None => (&empty, true, false, volume_out(100), &idle_status),
         };
         let lp = local_player(&Inputs {
             name: &self.name,
             queue,
             stopped,
+            starting_paused,
             status,
             position_ms: view.position_ms,
             volume,
@@ -664,6 +668,7 @@ mod tests {
             name: "fastui",
             queue: q,
             stopped: false,
+            starting_paused: false,
             status: s,
             position_ms: s.position_ms,
             volume: 65535,
@@ -676,6 +681,25 @@ mod tests {
 
     fn ids(ts: &[RemoteTrack]) -> Vec<&str> {
         ts.iter().map(|t| track_id(&t.uri)).collect()
+    }
+
+    #[test]
+    fn restored_paused_track_never_reads_as_playing() {
+        let q = queue(&["a", "b"], 1);
+        let none = Status::default();
+        let mut i = inputs(&q, &none);
+        i.starting_paused = true;
+        // Player not caught up yet, then loading at the restored position, then paused there.
+        assert!(!local_player(&i).is_playing);
+        let loading = status("b", PlayState::Loading, 83_000);
+        let i = Inputs { status: &loading, position_ms: 83_000, ..i };
+        let lp = local_player(&i);
+        assert!(!lp.is_playing && lp.is_buffering);
+        assert_eq!(lp.position_ms, 83_000);
+        let paused = status("b", PlayState::Paused, 83_000);
+        let lp = local_player(&Inputs { status: &paused, ..i });
+        assert!(!lp.is_playing && lp.track.is_some());
+        assert_eq!(lp.position_ms, 83_000);
     }
 
     #[test]

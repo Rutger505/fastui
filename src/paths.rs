@@ -10,7 +10,7 @@ use directories::ProjectDirs;
 pub struct Paths {
     /// `~/.config/fastui`: config.toml.
     pub config_dir: PathBuf,
-    /// `~/.local/share/fastui`: credentials, key store, history, played contexts.
+    /// `~/.local/share/fastui`: credentials, key store, history, played contexts, last queue.
     pub data_dir: PathBuf,
     /// `~/.cache/fastui`: audio cache (`audio/`), covers (`covers/`), library snapshots.
     pub cache_dir: PathBuf,
@@ -52,6 +52,11 @@ impl Paths {
 
     pub fn shuffle_file(&self) -> PathBuf {
         self.data_dir.join("shuffle.json")
+    }
+
+    /// Last local queue + position, restored paused on startup (`resume`).
+    pub fn queue_file(&self) -> PathBuf {
+        self.data_dir.join("queue.json")
     }
 
     pub fn covers_dir(&self) -> PathBuf {

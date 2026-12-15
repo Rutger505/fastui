@@ -143,8 +143,10 @@ Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `m
 ## Paths
 
 - Config: `~/.config/fastui/config.toml`
-- Data (credentials, key store, `history.json`, `played_contexts.json`, `shuffle.json`):
-  `~/.local/share/fastui`
+- Data (credentials, key store, `history.json`, `played_contexts.json`, `shuffle.json`,
+  `queue.json`): `~/.local/share/fastui`. `queue.json` = the last local queue + position: the
+  TUI starts with that track paused there (whole queue, shuffle, repeat), play resumes; saved on
+  queue changes, pause, every 15 s while playing and on quit, removed when the queue ended
 - Cache (audio `audio/`, covers `covers/`, library snapshots `library/`): `~/.cache/fastui`
 - State: `update.failed` (auto-update)
 - Log: `~/.local/state/fastui/fastui.log` (`fastui.log.1` = previous, rotated at 8 MB);
@@ -224,6 +226,8 @@ unlists it. Controlling other devices: "Remote control" above.
   (`i.scdn.co`, 640 px for now playing, 64/160 px for rows, disk cache of 256 MB).
 - **Controller** (`src/controller.rs`): queue ↔ player ↔ service glue used by the TUI and
   `fastui play`.
+- **Resume** (`src/resume.rs`): `queue.json` load/save; restored before Connect starts, paused
+  (Connect never activates for it, a load error stops on the track instead of skipping on).
 - **Remote** (`src/remote.rs`): Connect cluster + Jam state, control target, optimistic
   commands (pure, unit-tested) and the long-poll/command glue over the core's
   `connect_watch`/`connect_command`/`jam_*`.

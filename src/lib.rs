@@ -11,6 +11,7 @@ pub mod paths;
 pub mod player;
 pub mod queue;
 pub mod remote;
+pub mod resume;
 pub mod spotify;
 pub mod store;
 pub mod tui;
