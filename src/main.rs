@@ -281,7 +281,7 @@ async fn play(sp: Arc<Spotify>, paths: &Paths, opts: PlayerOptions, uris: &[Stri
     let mut ctl = Controller::new(sp.clone(), player.clone(), events, ShuffleStore::load(paths.shuffle_file()));
     let total = tracks.len();
     let mut started_at = Instant::now();
-    ctl.play_context(context, tracks, 0, "cli");
+    ctl.play_context(context, tracks, None, "cli");
     let mut track_started: Option<Instant> = None;
     let mut last_print = 0u64;
     let mut played = 0usize;

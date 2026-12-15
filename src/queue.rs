@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 
+use rand::Rng;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -115,10 +116,11 @@ impl Queue {
 
     /// Replace the context and start at `start` (index into `tracks`). Hand-queued tracks stay.
     /// `shuffle`: the context's remembered mode (`ShuffleStore`); the start track stays first.
-    pub fn set_context(&mut self, context: Option<ContextInfo>, tracks: Vec<Track>, start: usize, shuffle: bool) {
+    /// `start: None` plays the whole context: its first track, or a random one when shuffling.
+    pub fn set_context(&mut self, context: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize>, shuffle: bool) {
         let n = tracks.len();
         debug!(
-            "queue: context {} with {n} tracks, start {start}, shuffle {shuffle}",
+            "queue: context {} with {n} tracks, start {start:?}, shuffle {shuffle}",
             context.as_ref().map(|c| c.context.key()).unwrap_or_else(|| "-".into())
         );
         self.context = context;
@@ -132,7 +134,12 @@ impl Queue {
             self.pos = None;
             return;
         }
-        let start = start.min(n - 1);
+        let start = match start {
+            Some(i) => i.min(n - 1),
+            None if shuffle => rand::rng().random_range(0..n),
+            None => 0,
+        };
+        debug!("queue: starting at track {start}");
         self.order = (0..n).collect();
         self.pos = Some(start);
         if shuffle {
@@ -399,7 +406,7 @@ mod tests {
     #[test]
     fn plays_in_order_and_ends() {
         let mut q = Queue::new();
-        q.set_context(album(), tracks(&["a", "b", "c"]), 1, false);
+        q.set_context(album(), tracks(&["a", "b", "c"]), Some(1), false);
         assert_eq!(q.current().unwrap().id, "b");
         assert_eq!(q.peek_next().unwrap().id, "c");
         assert_eq!(id(q.advance(Advance::EndOfTrack)), Some("c".into()));
@@ -409,7 +416,7 @@ mod tests {
     #[test]
     fn queued_tracks_play_before_the_context_continues() {
         let mut q = Queue::new();
-        q.set_context(album(), tracks(&["a", "b", "c"]), 0, false);
+        q.set_context(album(), tracks(&["a", "b", "c"]), Some(0), false);
         q.add_to_queue(t("x"));
         q.add_to_queue(t("y"));
         assert_eq!(q.peek_next().unwrap().id, "x");
@@ -427,7 +434,7 @@ mod tests {
     #[test]
     fn previous_from_queued_returns_to_context_track() {
         let mut q = Queue::new();
-        q.set_context(album(), tracks(&["a", "b"]), 0, false);
+        q.set_context(album(), tracks(&["a", "b"]), Some(0), false);
         q.add_to_queue(t("x"));
         q.advance(Advance::User);
         assert_eq!(id(q.previous()), Some("a".into()));
@@ -437,7 +444,7 @@ mod tests {
     #[test]
     fn repeat_modes() {
         let mut q = Queue::new();
-        q.set_context(album(), tracks(&["a", "b"]), 1, false);
+        q.set_context(album(), tracks(&["a", "b"]), Some(1), false);
         q.set_repeat(Repeat::Track);
         assert_eq!(id(q.advance(Advance::EndOfTrack)), Some("b".into()));
         assert_eq!(id(q.advance(Advance::User)), Some("a".into()));
@@ -448,11 +455,29 @@ mod tests {
     }
 
     #[test]
+    fn whole_context_starts_random_when_shuffling_first_otherwise() {
+        let ids: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut q = Queue::new();
+        q.set_context(album(), tracks(&refs), None, false);
+        assert_eq!(q.current().unwrap().id, "0");
+        // 20 shuffled starts all landing on track 0 by chance: 1 in 50^20.
+        let starts: Vec<String> = (0..20)
+            .map(|_| {
+                q.set_context(album(), tracks(&refs), None, true);
+                assert_eq!(q.upcoming(100).len(), 49);
+                q.current().unwrap().id.clone()
+            })
+            .collect();
+        assert!(starts.iter().any(|s| s != "0"), "shuffled play always started on track 0");
+    }
+
+    #[test]
     fn shuffle_keeps_current_first_and_unshuffle_continues_in_order() {
         let mut q = Queue::new();
         let ids: Vec<String> = (0..20).map(|i| i.to_string()).collect();
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        q.set_context(album(), tracks(&refs), 5, true);
+        q.set_context(album(), tracks(&refs), Some(5), true);
         assert_eq!(q.current().unwrap().id, "5");
         let mut seen: Vec<String> = q.upcoming(100).iter().map(|t| t.id.clone()).collect();
         seen.sort();
@@ -469,7 +494,7 @@ mod tests {
     #[test]
     fn autoplay_request_and_append() {
         let mut q = Queue::new();
-        q.set_context(album(), tracks(&["a", "b", "c"]), 0, false);
+        q.set_context(album(), tracks(&["a", "b", "c"]), Some(0), false);
         assert!(q.autoplay_request(None).is_none());
         q.advance(Advance::User);
         let req = q.autoplay_request(None).unwrap();
@@ -487,7 +512,7 @@ mod tests {
     #[test]
     fn autoplay_exhausted_is_not_asked_again() {
         let mut q = Queue::new();
-        q.set_context(None, tracks(&["a"]), 0, false);
+        q.set_context(None, tracks(&["a"]), Some(0), false);
         let req = q.autoplay_request(None).unwrap();
         assert_eq!(req.seed, "spotify:track:a");
         assert!(q.append_autoplay(&req.key, vec![]));
@@ -500,7 +525,7 @@ mod tests {
     fn liked_seed_needs_username() {
         let mut q = Queue::new();
         let liked = Some(ContextInfo::liked());
-        q.set_context(liked, tracks(&["a"]), 0, false);
+        q.set_context(liked, tracks(&["a"]), Some(0), false);
         let req = q.autoplay_request(Some("rutger")).unwrap();
         assert_eq!(req.seed, "spotify:user:rutger:collection");
         assert!(q.append_autoplay(&req.key, vec![t("r")]));
