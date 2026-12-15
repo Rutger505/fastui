@@ -4,7 +4,12 @@
 //!   observer, which [`Target`] the playback keys control, optimistic updates, position
 //!   extrapolation, and the [`RemoteCommand`]s an [`Action`] becomes plus where they go.
 //! - Glue: [`spawn_watch`] (cluster long-poll), [`spawn_jam_watch`] (Jam pushes), [`Commander`]
-//!   (one serial command queue, so `n n` arrives in order), Jam get/join/leave, metadata.
+//!   (one serial queue for commands and transfers, so `n n` arrives in order), Jam
+//!   get/join/leave, metadata.
+//!
+//! Transfers: [`Remote::transfer`] starts a [`Switch`]; it ends when the cluster names the new
+//! device, fastui's receiver loaded the incoming state ([`Remote::taken_over`]), the server
+//! refuses, or [`SWITCH_TIMEOUT`] passes. No playback commands in between.
 //!
 //! The cluster view excludes fastui's own receiver (`src/connect.rs`; the core filters its own
 //! device and sets `active_is_me`), so remote targets are always other devices. Jams: guest in CONTROL mode only (`listen_here = false`); commands are
@@ -13,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fastify_core::{FastifyCore, JamInfo, RemoteCommand, RemoteDevice, RemoteState, RemoteTrack};
 use tokio::sync::mpsc;
@@ -33,6 +38,10 @@ const VOLUME_MAX: u32 = 65_535;
 const PLAY_LIST_MAX: usize = 200;
 /// Test override: commands only to this Connect device id (also a Jam host's device).
 pub const ONLY_ENV: &str = "FASTUI_CONNECT_ONLY";
+/// A transfer not completed within this failed.
+pub const SWITCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// This fastui in transfer notices.
+const HERE: &str = "this fastui";
 
 /// What the playback keys control.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,11 +83,39 @@ pub enum Action {
     Play { context_uri: Option<String>, tracks: Vec<Track>, start: Option<usize> },
 }
 
-/// Local playback, for the auto-attach decision.
+/// A Connect transfer to send; None = this fastui.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transfer {
+    pub id: u64,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    /// Names for logs.
+    pub from_name: String,
+    pub to_name: String,
+}
+
+/// What picking a device comes down to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Transfer(Transfer),
+    /// Playback is there already: only the keys move.
+    Control,
+}
+
+/// A transfer in progress.
+#[derive(Debug, Clone)]
+struct Switch {
+    transfer: Transfer,
+    deadline: Instant,
+}
+
+/// Local playback, for the auto-attach and transfer decisions.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LocalPlay {
     pub playing: bool,
     pub has_track: bool,
+    /// Listed as a Connect device: without that nothing can be transferred from/to here.
+    pub listed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +166,8 @@ pub struct Remote {
     /// The account's Jam (from jam_get), and whether the keys control it.
     jam: Option<JamInfo>,
     jam_attached: bool,
+    switch: Option<Switch>,
+    switch_id: u64,
     meta: HashMap<String, Track>,
     meta_pending: HashSet<String>,
     /// Last failed command, shown in the bar until one succeeds.
@@ -216,15 +255,54 @@ impl Remote {
     }
 
     /// New cluster state: follow playback moves, attach to a device that plays while local
-    /// doesn't, detach when nothing is active. Returns a notice for a target change.
+    /// doesn't, detach when nothing is active. Returns a notice for a target change. During a
+    /// transfer the target only changes once playback arrived.
     pub fn on_state(&mut self, s: RemoteState, local: LocalPlay) -> Option<String> {
-        let active = s.active_device_id.clone().filter(|_| !s.active_is_me);
+        self.server = Some(s.clone());
+        self.view = Some(s);
+        let Some(sw) = &self.switch else {
+            let moved = self.follow(local);
+            if moved.is_some() {
+                // An error about the previous target (or a transfer that arrived late after all).
+                self.error = None;
+            }
+            return moved;
+        };
+        let arrived = match &sw.transfer.to {
+            Some(to) => self.active_elsewhere().as_ref() == Some(to),
+            None => self.view.as_ref().is_some_and(|s| s.active_is_me),
+        };
+        if !arrived {
+            debug!("transfer to {}: active is {:?}, waiting", sw.transfer.to_name, self.active_elsewhere());
+            return None;
+        }
+        self.arrived()
+    }
+
+    /// The active device unless that's this fastui.
+    fn active_elsewhere(&self) -> Option<String> {
+        self.view.as_ref().filter(|s| !s.active_is_me)?.active_device_id.clone()
+    }
+
+    fn arrived(&mut self) -> Option<String> {
+        let t = self.switch.take()?.transfer;
+        // The cluster may still name the old device for a moment: don't re-attach to it.
+        self.local_for = if t.to.is_none() { t.from } else { None };
+        self.device = t.to;
+        self.error = None;
+        Some(format!("playback moved from {} to {}", t.from_name, t.to_name))
+    }
+
+    /// Set the target from the cluster state (see [`Self::on_state`]).
+    fn follow(&mut self, local: LocalPlay) -> Option<String> {
+        let s = self.view.clone()?;
+        let active = self.active_elsewhere();
         if self.local_for.is_some() && self.local_for != active {
             debug!("local choice for {:?} ends: active is now {active:?}", self.local_for);
             self.local_for = None;
         }
         let name_in = |id: &str| s.devices.iter().find(|d| d.id == id).map(|d| d.name.clone());
-        let change = match (self.device.clone(), &active) {
+        match (self.device.clone(), &active) {
             (Some(t), Some(a)) if &t != a => {
                 self.device = Some(a.clone());
                 Some(format!("playback moved to {}: keys control it", name_in(a).unwrap_or_else(|| "another device".into())))
@@ -243,10 +321,7 @@ impl Remote {
                 Some(format!("{} is playing: keys control it", name_in(a).unwrap_or_else(|| "another device".into())))
             }
             _ => None,
-        };
-        self.server = Some(s.clone());
-        self.view = Some(s);
-        change
+        }
     }
 
     /// Keys back to local playback (the remote device keeps playing).
@@ -256,15 +331,123 @@ impl Remote {
         self.jam_attached = false;
     }
 
-    /// Control `id`; only the active device (fastui doesn't transfer playback).
-    pub fn choose_device(&mut self, id: &str) -> Result<(), String> {
-        if self.active_device() != Some(id) {
-            return Err(format!("{} isn't playing: start playback there first (no transfer from fastui)", self.device_name(id)));
+    /// Move playback to `to` (None = this fastui). The source is what the bar shows: the
+    /// controlled device, else local playback when something is loaded, else the active device.
+    pub fn transfer(&mut self, to: Option<&str>, local: LocalPlay, now: Instant) -> Result<Pick, String> {
+        if let Some(to) = self.switching() {
+            return Err(format!("still switching to {to}"));
         }
-        self.device = Some(id.to_owned());
+        let active = self.active_elsewhere();
+        let has_track = self.view.as_ref().is_some_and(|s| s.track.is_some());
+        let from = match to {
+            None => {
+                if self.jam_attached() || active.is_none() || !has_track {
+                    debug!("pick {HERE}: nothing to move (active {active:?}, has track {has_track}, Jam {})", self.jam_attached());
+                    self.choose_local();
+                    return Ok(Pick::Control);
+                }
+                active
+            }
+            Some(to) => {
+                if active.as_deref() == Some(to) {
+                    self.device = Some(to.to_owned());
+                    self.local_for = None;
+                    self.jam_attached = false;
+                    return Ok(Pick::Control);
+                }
+                let Some(d) = self.devices().iter().find(|d| d.id == to) else {
+                    return Err("that device is gone".into());
+                };
+                if !d.can_play {
+                    return Err(format!("{} can't play", d.name));
+                }
+                if self.jam_attached() {
+                    return Err("keys control a Jam: press C or leave it before moving playback".into());
+                }
+                if local.has_track && self.device.is_none() {
+                    None
+                } else if active.is_some() && has_track {
+                    active
+                } else {
+                    return Err("nothing is playing: no playback to move".into());
+                }
+            }
+        };
+        if let (Some(from), Some(j)) = (&from, &self.jam)
+            && !j.is_host
+            && *from == j.host_device_id
+        {
+            return Err(format!("{} plays {}'s Jam: can't move it", self.device_name(from), j.host_name));
+        }
+        if (from.is_none() || to.is_none()) && !local.listed {
+            return Err(format!("{HERE} isn't a Connect device ([connect] enabled = false, or the player isn't running)"));
+        }
+        if let Some(only) = &self.only
+            && let Some(id) = [from.as_deref(), to].into_iter().flatten().find(|id| id != only)
+        {
+            return Err(format!("{ONLY_ENV}={only}: refusing a transfer involving {}", self.device_name(id)));
+        }
+        self.switch_id += 1;
+        let name = |id: Option<&str>| id.map_or_else(|| HERE.to_owned(), |id| self.device_name(id));
+        let t = Transfer {
+            id: self.switch_id,
+            from_name: name(from.as_deref()),
+            to_name: name(to),
+            from,
+            to: to.map(str::to_owned),
+        };
+        self.error = None;
         self.local_for = None;
-        self.jam_attached = false;
-        Ok(())
+        self.switch = Some(Switch { transfer: t.clone(), deadline: now + SWITCH_TIMEOUT });
+        Ok(Pick::Transfer(t))
+    }
+
+    /// Name of the device a transfer is moving playback to.
+    pub fn switching(&self) -> Option<&str> {
+        self.switch.as_ref().map(|s| s.transfer.to_name.as_str())
+    }
+
+    pub fn switch_deadline(&self) -> Option<Instant> {
+        self.switch.as_ref().map(|s| s.deadline)
+    }
+
+    /// fastui's receiver answered a load: a transfer to here is done, or failed with `result`'s
+    /// error. Returns a notice (Err: an error).
+    pub fn taken_over(&mut self, result: Result<(), String>, local: LocalPlay) -> Option<Result<String, String>> {
+        if self.switch.as_ref()?.transfer.to.is_some() {
+            return None;
+        }
+        match result {
+            Ok(()) => self.arrived().map(Ok),
+            Err(e) => self.switch_failed(&e, local).map(Err),
+        }
+    }
+
+    /// The server answered transfer `id`. Accepted: the devices still have to follow.
+    pub fn transfer_answered(&mut self, id: u64, result: Result<(), String>, local: LocalPlay) -> Option<String> {
+        if self.switch.as_ref().is_none_or(|s| s.transfer.id != id) {
+            debug!("transfer #{id} answered after it ended: {result:?}");
+            return None;
+        }
+        self.switch_failed(&result.err()?, local)
+    }
+
+    /// Give up on a transfer past its deadline; returns the error.
+    pub fn check_switch(&mut self, now: Instant, local: LocalPlay) -> Option<String> {
+        let sw = self.switch.as_ref().filter(|s| s.deadline <= now)?;
+        let gone = sw.transfer.to.as_ref().is_some_and(|to| !self.devices().iter().any(|d| d.id == *to));
+        let why = if gone { "the device is gone".into() } else { format!("it didn't take over within {} s", SWITCH_TIMEOUT.as_secs()) };
+        self.switch_failed(&why, local)
+    }
+
+    fn switch_failed(&mut self, why: &str, local: LocalPlay) -> Option<String> {
+        let t = self.switch.take()?.transfer;
+        let e = format!("moving playback to {} failed: {why}", t.to_name);
+        self.error = Some(e.clone());
+        if let Some(n) = self.follow(local) {
+            info!("after the failed transfer: {n}");
+        }
+        Some(e)
     }
 
     /// The account's Jam from jam_get (None: not in one). Returns a notice when the attached
@@ -377,6 +560,9 @@ impl Remote {
 
     /// The commands for `a` on the current target, with the optimistic change applied.
     pub fn command(&mut self, a: Action, now: u64) -> Result<Outgoing, String> {
+        if let Some(to) = self.switching() {
+            return Err(format!("switching to {to}, one moment"));
+        }
         let (device, to) = match self.target() {
             Target::Local => return Err("keys control local playback".into()),
             Target::Device(id) => {
@@ -540,6 +726,7 @@ pub enum RemoteMsg {
     State(Box<RemoteState>),
     Meta { ids: Vec<String>, result: Result<Vec<Track>, String> },
     CmdDone { label: String, to: String, result: Result<(), String> },
+    Transferred { id: u64, result: Result<(), String> },
     /// jam_get result; `cause` names what triggered the read (logs).
     Jam { cause: String, result: Result<Option<JamInfo>, String> },
     JamPush { reason: String },
@@ -631,30 +818,28 @@ pub fn spawn_jam_watch(core: Arc<FastifyCore>, sink: Sink) {
     });
 }
 
-/// One serial command queue to the core.
+#[derive(Debug)]
+pub enum Job {
+    Command(Outgoing),
+    Transfer(Transfer),
+}
+
+/// One serial queue of commands and transfers to the core.
 #[derive(Clone)]
 pub struct Commander {
-    tx: mpsc::UnboundedSender<Outgoing>,
+    tx: mpsc::UnboundedSender<Job>,
 }
 
 impl Commander {
     pub fn start(core: Arc<FastifyCore>, sink: Sink) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Outgoing>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Job>();
         tokio::spawn(async move {
-            while let Some(out) = rx.recv().await {
-                let t = std::time::Instant::now();
-                let mut result = Ok(());
-                for cmd in out.cmds {
-                    if let Err(e) = core.clone().connect_command(out.device.clone(), cmd).await {
-                        result = Err(format!("{e:#}"));
-                        break;
-                    }
-                }
-                match &result {
-                    Ok(()) => debug!("remote {} on {} done in {} ms", out.label, out.to, t.elapsed().as_millis()),
-                    Err(e) => warn!("remote {} on {} failed: {e}", out.label, out.to),
-                }
-                if !sink(RemoteMsg::CmdDone { label: out.label, to: out.to, result }) {
+            while let Some(job) = rx.recv().await {
+                let msg = match job {
+                    Job::Command(out) => run_command(&core, out).await,
+                    Job::Transfer(t) => run_transfer(&core, t).await,
+                };
+                if !sink(msg) {
                     break;
                 }
             }
@@ -662,19 +847,66 @@ impl Commander {
         Self { tx }
     }
 
-    /// Tests: a commander whose commands land in the returned receiver.
+    /// Tests: a commander whose jobs land in the returned receiver.
     #[cfg(test)]
-    pub fn capture() -> (Self, mpsc::UnboundedReceiver<Outgoing>) {
+    pub fn capture() -> (Self, mpsc::UnboundedReceiver<Job>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Self { tx }, rx)
     }
 
     pub fn send(&self, out: Outgoing) {
         info!("remote {} on {} (key)", out.label, out.to);
-        if self.tx.send(out).is_err() {
+        self.push(Job::Command(out));
+    }
+
+    pub fn transfer(&self, t: Transfer) {
+        info!("transfer #{} {} -> {} (picked)", t.id, t.from_name, t.to_name);
+        self.push(Job::Transfer(t));
+    }
+
+    fn push(&self, job: Job) {
+        if self.tx.send(job).is_err() {
             warn!("remote command worker is gone, command dropped");
         }
     }
+}
+
+async fn run_command(core: &Arc<FastifyCore>, out: Outgoing) -> RemoteMsg {
+    let t = Instant::now();
+    let mut result = Ok(());
+    for cmd in out.cmds {
+        if let Err(e) = core.clone().connect_command(out.device.clone(), cmd).await {
+            result = Err(format!("{e:#}"));
+            break;
+        }
+    }
+    match &result {
+        Ok(()) => debug!("remote {} on {} done in {} ms", out.label, out.to, t.elapsed().as_millis()),
+        Err(e) => warn!("remote {} on {} failed: {e}", out.label, out.to),
+    }
+    RemoteMsg::CmdDone { label: out.label, to: out.to, result }
+}
+
+async fn run_transfer(core: &Arc<FastifyCore>, t: Transfer) -> RemoteMsg {
+    let started = Instant::now();
+    let me = core.connect_device_id();
+    let (from, to) = (t.from.unwrap_or_else(|| me.clone()), t.to.unwrap_or(me));
+    // Bounded: a hanging request would hold up every later command.
+    let result = match tokio::time::timeout(SWITCH_TIMEOUT, core.clone().connect_transfer(from, to)).await {
+        Ok(r) => r.map_err(|e| format!("{e:#}")),
+        Err(_) => Err(format!("no answer within {} s", SWITCH_TIMEOUT.as_secs())),
+    };
+    match &result {
+        Ok(()) => info!("transfer #{} to {} accepted in {} ms", t.id, t.to_name, started.elapsed().as_millis()),
+        Err(e) => warn!("transfer #{} {} -> {} refused: {e}", t.id, t.from_name, t.to_name),
+    }
+    RemoteMsg::Transferred { id: t.id, result: result.map_err(|e| refusal(&e)) }
+}
+
+/// The server's refusal for the UI (the log has it in full): 410 COMMAND_FAILED is what it says
+/// when the device didn't answer.
+fn refusal(e: &str) -> String {
+    if e.contains("COMMAND_FAILED") { "the device didn't answer (410)".into() } else { e.to_owned() }
 }
 
 pub fn fetch_meta(sp: Arc<Spotify>, sink: Sink, ids: Vec<String>) {
@@ -804,8 +1036,8 @@ mod tests {
         }
     }
 
-    const IDLE: LocalPlay = LocalPlay { playing: false, has_track: false };
-    const LOCAL_PLAYING: LocalPlay = LocalPlay { playing: true, has_track: true };
+    const IDLE: LocalPlay = LocalPlay { playing: false, has_track: false, listed: true };
+    const LOCAL_PLAYING: LocalPlay = LocalPlay { playing: true, has_track: true, listed: true };
 
     fn jam(host: bool) -> JamInfo {
         JamInfo {
@@ -833,7 +1065,7 @@ mod tests {
         assert_eq!(r.label().as_deref(), Some("Pixel 9"));
         // A paused remote doesn't take the keys from local's loaded track.
         let mut r = Remote::new(None);
-        r.on_state(state(1, Some("phone"), false), LocalPlay { playing: false, has_track: true });
+        r.on_state(state(1, Some("phone"), false), LocalPlay { playing: false, has_track: true, listed: true });
         assert_eq!(r.target(), Target::Local);
     }
 
@@ -858,11 +1090,124 @@ mod tests {
         assert_eq!(r.target(), Target::Local, "no re-attach to the same device");
         r.on_state(state(3, Some("pc"), true), IDLE);
         assert_eq!(r.target(), Target::Device("pc".into()));
-        // Picking a device: only the active one.
-        assert!(r.choose_device("phone").is_err());
+        // Picking the active device moves only the keys.
         r.choose_local();
-        r.choose_device("pc").unwrap();
+        assert_eq!(r.transfer(Some("pc"), IDLE, Instant::now()), Ok(Pick::Control));
         assert_eq!(r.target(), Target::Device("pc".into()));
+    }
+
+    fn started(p: Result<Pick, String>) -> Transfer {
+        match p {
+            Ok(Pick::Transfer(t)) => t,
+            p => panic!("no transfer: {p:?}"),
+        }
+    }
+
+    fn active_me(version: u64) -> RemoteState {
+        RemoteState { active_is_me: true, ..state(version, None, false) }
+    }
+
+    #[test]
+    fn transfer_out_moves_the_keys_once_the_device_is_active() {
+        let mut r = Remote::new(None);
+        r.on_state(active_me(1), LOCAL_PLAYING);
+        let t = started(r.transfer(Some("pc"), LOCAL_PLAYING, Instant::now()));
+        assert_eq!((t.from, t.to.as_deref()), (None, Some("pc")));
+        assert_eq!(r.switching(), Some("Desktop"));
+        assert!(r.command(Action::Next, 0).is_err(), "no commands halfway");
+        assert!(r.transfer(Some("phone"), LOCAL_PLAYING, Instant::now()).is_err(), "one at a time");
+        assert!(r.transfer_answered(t.id, Ok(()), LOCAL_PLAYING).is_none());
+        assert!(r.switching().is_some(), "accepted isn't arrived");
+        r.on_state(active_me(2), LOCAL_PLAYING);
+        assert_eq!(r.target(), Target::Local);
+        // Paused playback moves too.
+        let n = r.on_state(state(3, Some("pc"), false), LOCAL_PLAYING).unwrap();
+        assert!(n.contains("this fastui to Desktop"), "{n}");
+        assert_eq!(r.target(), Target::Device("pc".into()));
+        assert_eq!(r.switching(), None);
+    }
+
+    #[test]
+    fn transfer_between_devices_ignores_the_gap() {
+        let mut r = Remote::new(None);
+        r.on_state(state(1, Some("phone"), true), IDLE);
+        let t = started(r.transfer(Some("pc"), LocalPlay { has_track: true, ..IDLE }, Instant::now()));
+        assert_eq!(t.from.as_deref(), Some("phone"), "the controlled device, not the paused local queue");
+        assert!(r.on_state(state(2, None, false), IDLE).is_none());
+        assert!(r.switching().is_some());
+        r.on_state(state(3, Some("pc"), true), IDLE);
+        assert_eq!(r.target(), Target::Device("pc".into()));
+    }
+
+    #[test]
+    fn transfer_in_takes_the_keys_and_keeps_them() {
+        let mut r = Remote::new(None);
+        r.on_state(state(1, Some("phone"), true), IDLE);
+        let t = started(r.transfer(None, IDLE, Instant::now()));
+        assert_eq!((t.from.as_deref(), t.to), (Some("phone"), None));
+        assert!(matches!(r.taken_over(Ok(()), IDLE), Some(Ok(_))));
+        assert_eq!(r.target(), Target::Local);
+        r.on_state(state(2, Some("phone"), true), LocalPlay { has_track: true, ..IDLE });
+        assert_eq!(r.target(), Target::Local, "late cluster state: no re-attach to the old device");
+        r.on_state(active_me(3), LOCAL_PLAYING);
+        assert_eq!(r.target(), Target::Local);
+        assert!(r.taken_over(Ok(()), LOCAL_PLAYING).is_none(), "a load without a transfer");
+    }
+
+    #[test]
+    fn failed_transfers_report_and_fall_back_to_the_real_target() {
+        let now = Instant::now();
+        let mut r = Remote::new(None);
+        r.on_state(state(1, Some("phone"), true), IDLE);
+        let t = started(r.transfer(Some("pc"), IDLE, now));
+        let e = r.transfer_answered(t.id, Err("403".into()), IDLE).unwrap();
+        assert!(e.contains("Desktop") && e.contains("403"), "{e}");
+        assert_eq!(r.error, Some(e));
+        assert_eq!(r.target(), Target::Device("phone".into()));
+
+        // Timeout, with the source gone meanwhile; a late answer changes nothing.
+        let t = started(r.transfer(Some("pc"), IDLE, now));
+        assert!(r.error.is_none());
+        r.on_state(RemoteState { devices: vec![], ..state(2, None, false) }, IDLE);
+        assert!(r.check_switch(now, IDLE).is_none());
+        let e = r.check_switch(now + SWITCH_TIMEOUT, IDLE).unwrap();
+        assert!(e.contains("gone"), "{e}");
+        assert_eq!(r.target(), Target::Local);
+        assert!(r.transfer_answered(t.id, Err("late".into()), IDLE).is_none());
+
+        r.on_state(state(3, Some("phone"), true), IDLE);
+        assert!(r.error.is_none(), "stale after the target moved");
+        assert!(refusal("not found: { Response status code: 410 Gone: {\"error_type\":\"COMMAND_FAILED\"} }").contains("didn't answer"));
+        started(r.transfer(None, IDLE, now));
+        assert!(matches!(r.taken_over(Err("no tracks".into()), IDLE), Some(Err(e)) if e.contains("no tracks")));
+        assert_eq!(r.target(), Target::Device("phone".into()));
+    }
+
+    #[test]
+    fn refused_transfers() {
+        let now = Instant::now();
+        let mut r = Remote::new(None);
+        r.on_state(state(1, None, false), IDLE);
+        assert!(r.transfer(Some("pc"), IDLE, now).unwrap_err().contains("nothing is playing"));
+        assert!(r.transfer(Some("tv"), LOCAL_PLAYING, now).unwrap_err().contains("gone"));
+        assert!(r.transfer(Some("pc"), LocalPlay { listed: false, ..LOCAL_PLAYING }, now).unwrap_err().contains("Connect device"));
+        assert_eq!(r.transfer(None, IDLE, now), Ok(Pick::Control), "nothing plays elsewhere");
+        let mut s = state(2, None, false);
+        s.devices[1].can_play = false;
+        r.on_state(s, IDLE);
+        assert!(r.transfer(Some("pc"), LOCAL_PLAYING, now).unwrap_err().contains("can't play"));
+
+        // Someone else's Jam plays on "pc".
+        r.on_state(state(3, Some("pc"), true), IDLE);
+        r.set_jam(Some(jam(false)));
+        assert!(r.transfer(None, IDLE, now).unwrap_err().contains("Jam"));
+
+        // Test override: both ends must be allowed.
+        let mut r = Remote::new(Some("pc".into()));
+        r.on_state(state(1, Some("phone"), true), IDLE);
+        assert!(r.transfer(None, IDLE, now).unwrap_err().contains(ONLY_ENV));
+        assert!(r.transfer(Some("pc"), IDLE, now).unwrap_err().contains(ONLY_ENV));
+        assert_eq!(r.switching(), None);
     }
 
     #[test]
@@ -950,7 +1295,7 @@ mod tests {
     fn shuffle_repeat_volume_and_seek() {
         let mut r = Remote::new(None);
         r.on_state(state(1, Some("phone"), false), IDLE);
-        r.choose_device("phone").unwrap();
+        assert_eq!(r.transfer(Some("phone"), IDLE, Instant::now()), Ok(Pick::Control));
         assert!(matches!(r.command(Action::Shuffle, 0).unwrap().cmds[..], [RemoteCommand::SetShuffle { on: true }]));
         let reps: Vec<(bool, bool)> = (0..3)
             .map(|_| match r.command(Action::Repeat, 0).unwrap().cmds[..] {

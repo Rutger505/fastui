@@ -568,6 +568,10 @@ fn draw_bar(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
 /// when another device plays while the keys control local.
 fn bar_title(app: &App) -> Line<'static> {
     let mut spans = vec![Span::raw(" Now Playing ")];
+    if let Some(to) = app.remote.switching() {
+        spans.push(Span::styled(format!("⇄ switching to {to}… "), Style::default().fg(Color::Black).bg(REMOTE)));
+        return Line::from(spans);
+    }
     match app.remote.label() {
         Some(on) => {
             spans.push(Span::styled(format!("⇄ on {on} "), Style::default().fg(Color::Black).bg(REMOTE)));
@@ -592,7 +596,7 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
     let h = (entries.len() as u16 + 4).min(area.height.saturating_sub(2));
     let rect = Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
     f.render_widget(Clear, rect);
-    let b = block(" Playback keys control (Enter pick · Esc close) ", true);
+    let b = block(" Play on (Enter move playback there · Esc close) ", true);
     let inner = b.inner(rect);
     f.render_widget(b, rect);
     let target = app.remote.target();
@@ -601,10 +605,10 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
     for (i, e) in entries.iter().enumerate().take(inner.height.saturating_sub(1) as usize) {
         let y = inner.y + i as u16;
         let (text, current, enabled) = match e {
-            PickerEntry::Local => ("This computer (local playback)".to_string(), target == Target::Local, true),
-            PickerEntry::Device { id, name, kind, active } => {
-                let state = if *active { if app.remote.state().is_some_and(|s| s.is_playing) { "playing" } else { "active" } } else { "idle" };
-                (format!("{name} ({kind}) · {state}"), target == Target::Device(id.clone()), *active)
+            PickerEntry::Local => ("This fastui".to_string(), target == Target::Local, true),
+            PickerEntry::Device { id, name, kind, active, can_play } => {
+                let state = if *active { if app.remote.state().is_some_and(|s| s.is_playing) { "playing" } else { "active" } } else if *can_play { "idle" } else { "can't play" };
+                (format!("{name} ({kind}) · {state}"), target == Target::Device(id.clone()), *active || *can_play)
             }
             PickerEntry::Jam => {
                 let j = app.remote.jam();
