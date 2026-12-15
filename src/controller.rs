@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use crate::history::ShuffleStore;
 use crate::models::{ContextInfo, Track};
 use crate::player::{PlayRequest, Player, PlayerEvent, Prefetcher};
-use crate::queue::{Advance, PREVIOUS_RESTARTS_AFTER_MS, Queue, Repeat};
+use crate::queue::{Advance, PREVIOUS_RESTARTS_AFTER_MS, Queue, Repeat, Upcoming};
 use crate::spotify::Spotify;
 
 /// Tracks downloaded ahead into the audio cache (Fastify: 3).
@@ -35,6 +35,9 @@ pub struct Controller {
     autoplay_in_flight: Option<String>,
     /// The queue ran out and playback stopped: an autoplay result restarts it.
     queue_ended: bool,
+    /// Playback was stopped on purpose (queue ended, too many errors): the player being stopped
+    /// isn't a track change in flight.
+    stopped: bool,
     /// Consecutive track failures; stop skipping after [`MAX_ERRORS_IN_ROW`] (network down).
     errors_in_row: u32,
 }
@@ -61,12 +64,71 @@ impl Controller {
             internal_rx,
             autoplay_in_flight: None,
             queue_ended: false,
+            stopped: false,
             errors_in_row: 0,
         }
     }
 
     pub fn player(&self) -> &Player {
         &self.player
+    }
+
+    /// Nothing plays and nothing is about to (queue ended, stopped after errors).
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Replace the queue from another device (Spotify Connect play/transfer): `tracks` as
+    /// `context`, `queued` hand-queued after the start track, at `start_ms`, maybe paused.
+    /// shuffle/repeat None keep the current mode (shuffle: the context's remembered one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        &mut self,
+        context: Option<ContextInfo>,
+        tracks: Vec<Track>,
+        queued: Vec<Track>,
+        start: Option<usize>,
+        shuffle: Option<bool>,
+        repeat: Option<Repeat>,
+        start_ms: u64,
+        paused: bool,
+        source: &'static str,
+    ) {
+        let key = context.as_ref().map(|c| c.context.key());
+        let shuffle = shuffle.unwrap_or_else(|| key.as_ref().map_or(self.queue.shuffle(), |k| self.shuffle.get(k)));
+        if let Some(k) = &key {
+            self.shuffle.set(k, shuffle);
+        }
+        info!(
+            "load {} ({} tracks, {} queued) from {start:?} at {start_ms} ms, {}, shuffle {shuffle} ({source})",
+            key.as_deref().unwrap_or("-"),
+            tracks.len(),
+            queued.len(),
+            if paused { "paused" } else { "playing" }
+        );
+        self.autoplay_in_flight = None;
+        self.queue.clear_queued();
+        self.queue.set_context(context, tracks, start, shuffle);
+        for t in queued {
+            self.queue.add_to_queue(t);
+        }
+        if let Some(r) = repeat {
+            self.queue.set_repeat(r);
+        }
+        self.start_current_at(source, start_ms, paused);
+    }
+
+    /// Jump to an upcoming entry, like picking it in the Queue tab.
+    pub fn skip_to(&mut self, to: Upcoming, source: &'static str) {
+        match to {
+            Upcoming::Queued(i) => self.play_queued(i, source),
+            Upcoming::Context(i) => self.skip_to_context(i, source),
+        }
+    }
+
+    /// The queue was edited directly (`queue` is public): preload/prefetch/autoplay again.
+    pub fn queue_changed(&mut self) {
+        self.after_change();
     }
 
     /// Play `tracks` as `context` from `start` (None: the whole context, random start when
@@ -87,6 +149,7 @@ impl Controller {
             Some(_) => self.start_current(source),
             None => {
                 info!("next ({source}): end of the queue, stopping");
+                self.stopped = true;
                 self.player.stop(source);
             }
         }
@@ -146,7 +209,14 @@ impl Controller {
     }
 
     pub fn toggle_shuffle(&mut self) {
-        let on = !self.queue.shuffle();
+        self.set_shuffle(!self.queue.shuffle());
+    }
+
+    pub fn set_shuffle(&mut self, on: bool) {
+        if self.queue.shuffle() == on {
+            debug!("shuffle already {}", if on { "on" } else { "off" });
+            return;
+        }
         self.queue.set_shuffle(on);
         if let Some(c) = self.queue.context() {
             self.shuffle.set(&c.context.key(), on);
@@ -157,10 +227,14 @@ impl Controller {
 
     pub fn cycle_repeat(&mut self) -> Repeat {
         let r = self.queue.repeat().cycle();
+        self.set_repeat(r);
+        r
+    }
+
+    pub fn set_repeat(&mut self, r: Repeat) {
         self.queue.set_repeat(r);
         info!("repeat {r:?}");
         self.after_change();
-        r
     }
 
     fn request_for(&self, t: &Track, source: &'static str, album_gain: bool) -> PlayRequest {
@@ -175,15 +249,30 @@ impl Controller {
     }
 
     fn start_current(&mut self, source: &'static str) {
+        self.start_current_at(source, 0, false);
+    }
+
+    fn start_current_at(&mut self, source: &'static str, start_ms: u64, paused: bool) {
         let Some(t) = self.queue.current().cloned() else {
             debug!("nothing to play");
             return;
         };
         self.queue_ended = false;
-        let req = self.request_for(&t, source, self.queue.album_gain());
+        self.stopped = false;
+        let mut req = self.request_for(&t, source, self.queue.album_gain());
+        req.start_ms = start_ms;
+        req.paused = paused;
         self.player.play(req);
-        self.spotify.history.record(&t);
+        self.record(&t);
         self.after_change();
+    }
+
+    fn record(&self, t: &Track) {
+        if t.is_stub() {
+            debug!("history: {} not recorded, metadata still missing", t.id);
+        } else {
+            self.spotify.history.record(t);
+        }
     }
 
     /// Preload the next track, prefetch upcoming ones, fetch autoplay when due.
@@ -269,7 +358,7 @@ impl Controller {
                 let moved = self.queue.advance(Advance::EndOfTrack);
                 match moved {
                     Some(t) if &t.id == next => {
-                        self.spotify.history.record(&t);
+                        self.record(&t);
                         self.after_change();
                     }
                     // Queue changed after the preload: play what the queue says.
@@ -284,6 +373,7 @@ impl Controller {
                 None => {
                     info!("queue ended after {track_id}");
                     self.queue_ended = true;
+                    self.stopped = true;
                 }
             },
             PlayerEvent::Playing { .. } => self.errors_in_row = 0,
@@ -291,6 +381,7 @@ impl Controller {
                 self.errors_in_row += 1;
                 if self.errors_in_row >= MAX_ERRORS_IN_ROW {
                     warn!("{track_id} failed ({message}); {} failures in a row, stopping", self.errors_in_row);
+                    self.stopped = true;
                 } else if self.queue.current().is_some_and(|t| &t.id == track_id) {
                     warn!("{track_id} failed ({message}), skipping to the next track");
                     self.next("skip after error");

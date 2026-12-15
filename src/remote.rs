@@ -6,8 +6,8 @@
 //! - Glue: [`spawn_watch`] (cluster long-poll), [`spawn_jam_watch`] (Jam pushes), [`Commander`]
 //!   (one serial command queue, so `n n` arrives in order), Jam get/join/leave, metadata.
 //!
-//! fastui only observes the cluster: it's no Connect device itself, so other devices don't see
-//! its local playback. Jams: guest in CONTROL mode only (`listen_here = false`); commands are
+//! The cluster view excludes fastui's own receiver (`src/connect.rs`; the core filters its own
+//! device and sets `active_is_me`), so remote targets are always other devices. Jams: guest in CONTROL mode only (`listen_here = false`); commands are
 //! plain Connect commands to the host's device (`JamInfo::host_device_id`), now playing comes
 //! from the cluster like for any device (`jam_command` is only for listening here, unsupported).
 
@@ -549,7 +549,7 @@ fn backoff(failures: u32) -> Duration {
     Duration::from_secs(2u64 << failures.min(4))
 }
 
-/// Follow the account's Connect cluster (hidden observer; read-only).
+/// Follow the account's Connect cluster (read-only).
 pub fn spawn_watch(core: Arc<FastifyCore>, sink: Sink) {
     tokio::spawn(async move {
         let (mut version, mut failures) = (0u64, 0u32);

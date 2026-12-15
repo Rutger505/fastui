@@ -6,8 +6,11 @@
 //! Pure model: no I/O, no player calls. The caller plays what `advance`/`previous` return,
 //! preloads `peek_next`, prefetches `upcoming`, and asks the core for autoplay via
 //! `autoplay_request` → `append_autoplay`.
+//!
+//! Every entry has a [`Uid`], stable while it's in the queue (Spotify Connect refers to queue
+//! entries by uid: skip to, reorder, remove).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rand::Rng;
 use rand::seq::SliceRandom;
@@ -55,6 +58,30 @@ pub enum Advance {
     User,
 }
 
+/// Stable id of one queue entry, unique per process (random base, then counting).
+pub type Uid = u64;
+
+/// One queue entry, for views that need its identity (Connect state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Item<'a> {
+    pub track: &'a Track,
+    pub uid: Uid,
+    pub origin: Origin,
+}
+
+/// Where an upcoming entry is: hand-queued index, or offset into `upcoming_context`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upcoming {
+    Queued(usize),
+    Context(usize),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    uid: Uid,
+    track: Track,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoplayRequest {
     /// Context uri, or `spotify:track:<last>` without one.
@@ -70,19 +97,23 @@ pub struct Queue {
     context: Option<ContextInfo>,
     /// Context tracks, then autoplay ones from `autoplay_from`.
     tracks: Vec<Track>,
+    /// Uid per `tracks` entry.
+    uids: Vec<Uid>,
     autoplay_from: usize,
     /// Play order: indices into `tracks`.
     order: Vec<usize>,
     /// Index into `order` of the current (or, while a queued track plays, last) context track.
     pos: Option<usize>,
     /// Hand-queued, next first.
-    user: VecDeque<Track>,
+    user: VecDeque<Entry>,
     /// The current track is a hand-queued one (taken from `user`).
-    playing_queued: Option<Track>,
+    playing_queued: Option<Entry>,
     shuffle: bool,
     repeat: Repeat,
     /// Autoplay key that returned nothing: don't ask again.
     autoplay_exhausted: Option<String>,
+    /// Last uid handed out.
+    last_uid: Uid,
 }
 
 enum Step {
@@ -95,7 +126,13 @@ enum Step {
 
 impl Queue {
     pub fn new() -> Self {
-        Self::default()
+        // Random base: uids from an earlier run (still in other clients' views) never match.
+        Self { last_uid: rand::rng().random::<u64>() >> 16, ..Self::default() }
+    }
+
+    fn new_uid(&mut self) -> Uid {
+        self.last_uid = self.last_uid.wrapping_add(1);
+        self.last_uid
     }
 
     pub fn context(&self) -> Option<&ContextInfo> {
@@ -111,7 +148,7 @@ impl Queue {
     }
 
     pub fn user_queue(&self) -> impl Iterator<Item = &Track> {
-        self.user.iter()
+        self.user.iter().map(|e| &e.track)
     }
 
     /// Replace the context and start at `start` (index into `tracks`). Hand-queued tracks stay.
@@ -125,6 +162,7 @@ impl Queue {
         );
         self.context = context;
         self.tracks = tracks;
+        self.uids = (0..n).map(|_| self.new_uid()).collect();
         self.autoplay_from = n;
         self.playing_queued = None;
         self.autoplay_exhausted = None;
@@ -152,7 +190,18 @@ impl Queue {
     }
 
     pub fn current(&self) -> Option<&Track> {
-        self.playing_queued.as_ref().or_else(|| self.current_index().map(|i| &self.tracks[i]))
+        self.playing_queued.as_ref().map(|e| &e.track).or_else(|| self.current_index().map(|i| &self.tracks[i]))
+    }
+
+    pub fn current_item(&self) -> Option<Item<'_>> {
+        if let Some(e) = &self.playing_queued {
+            return Some(Item { track: &e.track, uid: e.uid, origin: Origin::Queued });
+        }
+        self.current_index().map(|i| self.item(i))
+    }
+
+    fn item(&self, i: usize) -> Item<'_> {
+        Item { track: &self.tracks[i], uid: self.uids[i], origin: self.origin_of(i) }
     }
 
     pub fn current_origin(&self) -> Option<Origin> {
@@ -210,7 +259,7 @@ impl Queue {
     pub fn peek_next(&self) -> Option<&Track> {
         match self.step(Advance::EndOfTrack)? {
             Step::Same => self.current(),
-            Step::Queued => self.user.front(),
+            Step::Queued => self.user.front().map(|e| &e.track),
             Step::To(p) => Some(&self.tracks[self.order[p]]),
             Step::Wrap if !self.shuffle => Some(&self.tracks[self.order[0]]),
             Step::Wrap => None,
@@ -269,7 +318,109 @@ impl Queue {
     /// Hand-queued first, then the context in play order (no wrap), at most `n`.
     pub fn upcoming(&self, n: usize) -> Vec<&Track> {
         let ctx = self.pos.map(|p| p + 1).unwrap_or(self.order.len());
-        self.user.iter().chain(self.order[ctx.min(self.order.len())..].iter().map(|&i| &self.tracks[i])).take(n).collect()
+        self.user.iter().map(|e| &e.track).chain(self.order[ctx.min(self.order.len())..].iter().map(|&i| &self.tracks[i])).take(n).collect()
+    }
+
+    /// [`Self::upcoming`] with uids and origins.
+    pub fn upcoming_items(&self, n: usize) -> Vec<Item<'_>> {
+        let queued = self.user.iter().map(|e| Item { track: &e.track, uid: e.uid, origin: Origin::Queued });
+        queued.chain(self.order[self.context_from()..].iter().map(|&i| self.item(i))).take(n).collect()
+    }
+
+    /// Played context entries before the current one, oldest first, at most `n` (hand-queued
+    /// tracks that played are gone).
+    pub fn played_items(&self, n: usize) -> Vec<Item<'_>> {
+        let Some(pos) = self.pos else { return Vec::new() };
+        // While a queued track plays, the context track at `pos` already played.
+        let end = if self.playing_queued.is_some() { pos + 1 } else { pos }.min(self.order.len());
+        self.order[end.saturating_sub(n)..end].iter().map(|&i| self.item(i)).collect()
+    }
+
+    /// Index into `order` of the first upcoming context entry.
+    fn context_from(&self) -> usize {
+        self.pos.map(|p| p + 1).unwrap_or(self.order.len()).min(self.order.len())
+    }
+
+    /// An upcoming entry by uid, else the first upcoming one with `track_id`.
+    pub fn find_upcoming(&self, uid: Option<Uid>, track_id: &str) -> Option<Upcoming> {
+        let ctx = &self.order[self.context_from()..];
+        let by = |f: &dyn Fn(Uid, &Track) -> bool| {
+            self.user
+                .iter()
+                .position(|e| f(e.uid, &e.track))
+                .map(Upcoming::Queued)
+                .or_else(|| ctx.iter().position(|&i| f(self.uids[i], &self.tracks[i])).map(Upcoming::Context))
+        };
+        uid.and_then(|u| by(&|x, _| x == u)).or_else(|| by(&|_, t| t.id == track_id))
+    }
+
+    /// Another client edited the upcoming list it saw (the first `window` entries of
+    /// `upcoming_items`): window entries missing from `wanted` are removed, the rest follow its
+    /// order (hand-queued stay before the context). Entries past the window are kept. Returns
+    /// how many were removed.
+    pub fn set_upcoming(&mut self, wanted: &[Uid], window: usize) -> usize {
+        let seen: HashSet<Uid> = self.upcoming_items(window).iter().map(|i| i.uid).collect();
+        let rank: HashMap<Uid, usize> = wanted.iter().enumerate().map(|(i, &u)| (u, i)).collect();
+        let before = self.user.len() + self.order.len();
+        let (mut win, rest): (Vec<Entry>, Vec<Entry>) = self.user.drain(..).partition(|e| seen.contains(&e.uid));
+        win.retain(|e| rank.contains_key(&e.uid));
+        win.sort_by_key(|e| rank[&e.uid]);
+        self.user = win.into_iter().chain(rest).collect();
+        // The context part of the window is a prefix of the upcoming context entries.
+        let from = self.context_from();
+        let k = self.order[from..].iter().take_while(|&&i| seen.contains(&self.uids[i])).count();
+        let mut seg: Vec<usize> = self.order[from..from + k].iter().copied().filter(|&i| rank.contains_key(&self.uids[i])).collect();
+        seg.sort_by_key(|&i| rank[&self.uids[i]]);
+        self.order.splice(from..from + k, seg);
+        let removed = before - (self.user.len() + self.order.len());
+        debug!("queue: upcoming set ({} wanted, {removed} removed)", wanted.len());
+        removed
+    }
+
+    /// Fill stub entries (id only, empty title) with their metadata. Returns how many.
+    pub fn fill_stubs(&mut self, by_id: &HashMap<String, Track>) -> usize {
+        let queued = self.user.iter_mut().chain(self.playing_queued.as_mut()).map(|e| &mut e.track);
+        let mut n = 0;
+        for t in self.tracks.iter_mut().chain(queued) {
+            if t.is_stub()
+                && let Some(full) = by_id.get(&t.id)
+            {
+                *t = full.clone();
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Remove stub entries with these ids (unavailable tracks), except the current one.
+    /// Returns how many.
+    pub fn drop_stubs(&mut self, ids: &HashSet<String>) -> usize {
+        let cur = self.current_index().filter(|_| self.playing_queued.is_none());
+        let gone = |t: &Track| t.is_stub() && ids.contains(&t.id);
+        let before = self.user.len() + self.tracks.len();
+        self.user.retain(|e| !gone(&e.track));
+        let keep: Vec<bool> = self.tracks.iter().enumerate().map(|(i, t)| Some(i) == cur || !gone(t)).collect();
+        if keep.contains(&false) {
+            // Old index -> new index for the kept ones.
+            let mut map = vec![None; keep.len()];
+            let mut next = 0;
+            for (i, &k) in keep.iter().enumerate() {
+                if k {
+                    map[i] = Some(next);
+                    next += 1;
+                }
+            }
+            if let Some(p) = self.pos {
+                self.pos = Some(self.order[..p].iter().filter(|&&i| keep[i]).count());
+            }
+            self.order = self.order.iter().filter_map(|&i| map[i]).collect();
+            self.autoplay_from = keep[..self.autoplay_from].iter().filter(|&&k| k).count();
+            let mut it = keep.iter();
+            self.tracks.retain(|_| *it.next().expect("same length"));
+            let mut it = keep.iter();
+            self.uids.retain(|_| *it.next().expect("same length"));
+        }
+        before - (self.user.len() + self.tracks.len())
     }
 
     /// Upcoming context tracks with their origin (TUI queue view).
@@ -278,13 +429,15 @@ impl Queue {
         self.order[from..].iter().map(|&i| (&self.tracks[i], self.origin_of(i))).collect()
     }
 
-    pub fn add_to_queue(&mut self, track: Track) {
+    pub fn add_to_queue(&mut self, track: Track) -> Uid {
         debug!("queue: +{} (hand-queued, {} waiting)", track.id, self.user.len() + 1);
-        self.user.push_back(track);
+        let uid = self.new_uid();
+        self.user.push_back(Entry { uid, track });
+        uid
     }
 
     pub fn remove_queued(&mut self, index: usize) -> Option<Track> {
-        self.user.remove(index)
+        self.user.remove(index).map(|e| e.track)
     }
 
     pub fn clear_queued(&mut self) {
@@ -369,6 +522,10 @@ impl Queue {
         let fresh: Vec<Track> = tracks.into_iter().filter(|t| !seen.contains(t.id.as_str())).collect();
         debug!("queue: +{} autoplay tracks", fresh.len());
         self.tracks.extend(fresh);
+        for _ in start..self.tracks.len() {
+            let uid = self.new_uid();
+            self.uids.push(uid);
+        }
         self.order.extend(start..self.tracks.len());
         true
     }
@@ -519,6 +676,44 @@ mod tests {
         assert!(q.autoplay_request(None).is_none());
         q.set_repeat(Repeat::Context);
         assert!(q.autoplay_request(None).is_none());
+    }
+
+    #[test]
+    fn uids_are_stable_and_distinct() {
+        let mut q = Queue::new();
+        q.set_context(album(), tracks(&["a", "a", "b"]), Some(0), false);
+        let x = q.add_to_queue(t("x"));
+        let up: Vec<Uid> = q.upcoming_items(10).iter().map(|i| i.uid).collect();
+        assert_eq!(up[0], x);
+        let all: HashSet<Uid> = up.iter().copied().chain(q.current_item().map(|i| i.uid)).collect();
+        assert_eq!(all.len(), 4);
+        q.advance(Advance::User);
+        assert_eq!(q.current_item().unwrap().uid, x);
+        assert_eq!(q.current_item().unwrap().origin, Origin::Queued);
+        q.advance(Advance::User);
+        assert_eq!(q.current_item().unwrap().uid, up[1]);
+        assert_eq!(q.played_items(10).len(), 1);
+    }
+
+    #[test]
+    fn stubs_fill_and_unavailable_ones_drop() {
+        let mut q = Queue::new();
+        let mut ts = tracks(&["a", "b", "c", "d"]);
+        for t in &mut ts[1..] {
+            t.title.clear();
+        }
+        q.set_context(album(), ts, Some(2), false);
+        let cur = q.current_item().unwrap().uid;
+        let d_uid = q.upcoming_items(1)[0].uid;
+        let by_id: HashMap<String, Track> = [("d".to_string(), t("d"))].into();
+        assert_eq!(q.fill_stubs(&by_id), 1);
+        // b and c are unavailable; c plays, so it stays.
+        assert_eq!(q.drop_stubs(&["b".to_string(), "c".to_string()].into()), 1);
+        assert_eq!(q.current_item().unwrap().uid, cur);
+        assert_eq!(q.current().unwrap().id, "c");
+        let up = q.upcoming_items(5);
+        assert_eq!((up[0].track.id.as_str(), up[0].uid, up[0].track.title.as_str()), ("d", d_uid, "d"));
+        assert_eq!(q.played_items(5).iter().map(|i| i.track.id.as_str()).collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]
