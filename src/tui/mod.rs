@@ -341,7 +341,7 @@ mod tests {
         app.on_key(key('c'));
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
         let s = screen(&t);
-        for want in ["Play on (Enter move playback there", "This fastui", "▶ Pixel 9 (smartphone) · playing"] {
+        for want in ["Play on (Enter move playback there", "This fastui", "▶ Pixel 9 · playing"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
