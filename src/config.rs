@@ -1,5 +1,6 @@
 //! `~/.config/fastui/config.toml`. Every key is optional; a missing file = defaults.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -19,6 +20,10 @@ pub struct Config {
     pub normalisation_level: NormalisationLevel,
     /// Start volume, 0..=100.
     pub volume: u8,
+    /// Covers in the TUI (rows, now playing bar, now playing view).
+    pub covers: bool,
+    /// TUI key bindings: action → keys (vim notation), replacing that action's defaults.
+    pub keys: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for Config {
@@ -29,6 +34,8 @@ impl Default for Config {
             normalisation: true,
             normalisation_level: NormalisationLevel::Normal,
             volume: 100,
+            covers: true,
+            keys: BTreeMap::new(),
         }
     }
 }

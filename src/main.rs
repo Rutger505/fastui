@@ -1,6 +1,5 @@
 //! fastui: fast vim-style Spotify TUI on Fastify's librespot core.
 
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,6 +16,7 @@ use fastui::paths::Paths;
 use fastui::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use fastui::spotify::{self, Spotify};
 use fastui::logging;
+use fastui::tui;
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FASTUI_COMMIT_SHORT"), ")");
 const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\ncommit ", env!("FASTUI_COMMIT"));
@@ -55,14 +55,15 @@ enum Cmd {
 }
 
 fn main() {
+    let started = Instant::now();
     let cli = Cli::parse();
-    if let Err(e) = run(cli) {
+    if let Err(e) = run(cli, started) {
         eprintln!("fastui: {e:#}");
         std::process::exit(1);
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli, started: Instant) -> Result<()> {
     let paths = Paths::from_env()?;
     paths.create_all()?;
     let config = Config::load(&paths.config_file())?;
@@ -71,24 +72,24 @@ fn run(cli: Cli) -> Result<()> {
     let _log_guard = logging::init(&paths.log_file(), config.log_level.as_deref(), headless && std::env::var_os("FASTUI_STDERR_LOG").is_some())?;
     info!("fastui {VERSION} starting, data {}", paths.data_dir.display());
     // Logged while the log guard is still alive.
-    let result = run_cmd(cli.cmd, paths, config);
+    let result = run_cmd(cli.cmd, paths, config, started);
     if let Err(e) = &result {
         error!("fatal: {e:#}");
     }
     result
 }
 
-fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config) -> Result<()> {
-    let Some(cmd) = cmd else {
-        println!("fastui {VERSION}: the TUI isn't built yet. Try `fastui login`, `fastui recent`, `fastui play <uri>`.");
-        return Ok(());
-    };
+fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config, started: Instant) -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("fastui-rt")
         .enable_all()
         .build()
         .context("starting the tokio runtime")?;
+    let Some(cmd) = cmd else {
+        let null_sink = std::env::var_os("FASTUI_NULL_SINK").is_some_and(|v| v != "0" && !v.is_empty());
+        return tui::run(&rt, paths, config, tui::Options { null_sink, started });
+    };
     rt.block_on(async move {
         let core = spotify::open_core(&paths, config.audio_cache_mb)?;
         match cmd {

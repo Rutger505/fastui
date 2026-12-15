@@ -1,0 +1,596 @@
+//! Drawing. Only visible rows are drawn; covers come from the `Images` cache (a miss draws a
+//! placeholder and starts the load), so a frame never waits on network or disk.
+
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear};
+use ratatui_image::Image;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::app::{App, Input, LyricsState};
+use super::focus::Pane;
+use super::images::Images;
+use super::keys::{Action, format_keys};
+use super::pages::{DataKey, Item, PageKind, Tab, TrackRole, format_age, format_ms};
+use crate::covers::CoverSize;
+use crate::models::{ContextRef, Track};
+use crate::player::PlayState;
+use crate::queue::Repeat;
+
+const ACCENT: Color = Color::Rgb(30, 215, 96);
+const DIM: Color = Color::Rgb(140, 140, 150);
+const FAINT: Color = Color::Rgb(90, 90, 100);
+const BORDER: Color = Color::Rgb(70, 70, 80);
+const SEL_FOCUSED: Color = Color::Rgb(52, 52, 66);
+const SEL_UNFOCUSED: Color = Color::Rgb(34, 34, 42);
+const PLACEHOLDER: Color = Color::Rgb(40, 40, 48);
+const LIKED_BG: Color = Color::Rgb(80, 56, 170);
+const ERROR: Color = Color::Rgb(240, 90, 90);
+const SIDEBAR_W: u16 = 30;
+const BAR_H: u16 = 6;
+
+pub fn draw(f: &mut Frame, app: &mut App, img: &mut Images) {
+    img.begin_frame();
+    let area = f.area();
+    let [body, bar, status] = Layout::vertical([Constraint::Min(6), Constraint::Length(BAR_H), Constraint::Length(1)]).areas(area);
+    let side_w = SIDEBAR_W.min(body.width / 3);
+    let [side, main] = Layout::horizontal([Constraint::Length(side_w), Constraint::Min(10)]).areas(body);
+    let nav_h = (Tab::ALL.len() as u16 + 2).min(side.height / 2);
+    let [nav, lib] = Layout::vertical([Constraint::Length(nav_h), Constraint::Min(3)]).areas(side);
+    app.panes = vec![(Pane::Nav, nav), (Pane::Library, lib), (Pane::Main, main), (Pane::Player, bar)];
+
+    draw_nav(f, app, nav);
+    draw_library(f, app, lib);
+    draw_main(f, app, img, main);
+    draw_bar(f, app, img, bar);
+    draw_status(f, app, img, status);
+    if let Some(scroll) = app.help {
+        draw_help(f, app, scroll, area);
+    }
+}
+
+fn block(title: impl Into<Line<'static>>, focused: bool) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if focused { ACCENT } else { BORDER }))
+        .title(title.into().style(Style::default().fg(if focused { ACCENT } else { Color::Gray }).add_modifier(Modifier::BOLD)))
+}
+
+/// Cut to `width` columns, with … when cut.
+fn fit(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > width - 1 {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, width: u16, style: Style) -> u16 {
+    if width == 0 {
+        return x;
+    }
+    let s = fit(s, width as usize);
+    buf.set_stringn(x, y, &s, width as usize, style).0
+}
+
+fn put_right(buf: &mut Buffer, right: u16, y: u16, s: &str, style: Style) -> u16 {
+    let w = s.width() as u16;
+    let x = right.saturating_sub(w);
+    buf.set_stringn(x, y, s, w as usize, style);
+    x
+}
+
+// --- sidebar ---
+
+fn draw_nav(f: &mut Frame, app: &App, area: Rect) {
+    let focused = app.focus == Pane::Nav;
+    let b = block(" fastui ", focused);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let root = app.root_tab();
+    let buf = f.buffer_mut();
+    for (i, tab) in Tab::ALL.iter().enumerate() {
+        let y = inner.y + i as u16;
+        if y >= inner.bottom() {
+            break;
+        }
+        let row = Rect::new(inner.x, y, inner.width, 1);
+        if focused && i == app.nav_sel {
+            buf.set_style(row, Style::default().bg(SEL_FOCUSED));
+        }
+        let active = *tab == root;
+        let style = if active { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
+        let x = put(buf, inner.x + 1, y, &format!("{} ", i + 1), 2, Style::default().fg(FAINT));
+        put(buf, x + 1, y, tab.title(), inner.width.saturating_sub(4), style);
+    }
+}
+
+fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Pane::Library;
+    let b = block(" Library ", focused);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let h = inner.height as usize;
+    if h == 0 {
+        return;
+    }
+    if app.lib_sel < app.lib_offset {
+        app.lib_offset = app.lib_sel;
+    } else if app.lib_sel >= app.lib_offset + h {
+        app.lib_offset = app.lib_sel + 1 - h;
+    }
+    let open = match &app.top().kind {
+        PageKind::Context(i) => Some(i.context.clone()),
+        PageKind::Tab(Tab::Liked) => Some(ContextRef::Liked),
+        _ => None,
+    };
+    let playing = app.ctl.as_ref().and_then(|c| c.queue.context()).map(|c| c.context.clone());
+    let lib = app.library();
+    let total = 1 + lib.len();
+    let buf = f.buffer_mut();
+    for (row, i) in (app.lib_offset..total).take(h).enumerate() {
+        let y = inner.y + row as u16;
+        let (ctx, name) = if i == 0 {
+            (ContextRef::Liked, "♥ Liked Songs".to_string())
+        } else {
+            (ContextRef::Playlist(lib[i - 1].id.clone()), lib[i - 1].name.clone())
+        };
+        if focused && i == app.lib_sel {
+            buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::default().bg(SEL_FOCUSED));
+        }
+        let style = if open.as_ref() == Some(&ctx) { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
+        let mark = if playing.as_ref() == Some(&ctx) { "♪" } else { " " };
+        put(buf, inner.x, y, mark, 1, Style::default().fg(ACCENT));
+        put(buf, inner.x + 1, y, &name, inner.width.saturating_sub(1), style);
+    }
+    if lib.is_empty() {
+        let msg = if app.loading.contains(&DataKey::Playlists) {
+            "loading playlists…".to_string()
+        } else if let Some(e) = app.errors.get(&DataKey::Playlists) {
+            format!("error: {e}")
+        } else {
+            String::new()
+        };
+        if inner.height > 1 {
+            put(buf, inner.x + 1, inner.y + 1, &msg, inner.width.saturating_sub(1), Style::default().fg(DIM));
+        }
+    }
+}
+
+// --- main ---
+
+fn page_state(app: &App) -> (Option<DataKey>, bool, Option<String>) {
+    let key = match &app.top().kind {
+        PageKind::Tab(Tab::Search) => (!app.search_query.is_empty()).then(|| DataKey::Search(app.search_query.clone())),
+        _ => app.top().data_key(),
+    };
+    let loading = key.as_ref().is_some_and(|k| app.loading.contains(k));
+    let error = key.as_ref().and_then(|k| app.errors.get(k).cloned());
+    (key, loading, error)
+}
+
+fn draw_main(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect) {
+    let focused = app.focus == Pane::Main;
+    let (key, loading, error) = page_state(app);
+    let page = app.top();
+    let mut right = Vec::new();
+    if loading {
+        right.push(Span::styled(if page.has_data { " refreshing… " } else { " loading… " }, Style::default().fg(DIM)));
+    }
+    if error.is_some() {
+        right.push(Span::styled(" error ", Style::default().fg(ERROR)));
+    }
+    let back = if app.stack.len() > 1 { "‹ " } else { "" };
+    let b = block(format!(" {back}{} ", page.title()), focused).title_top(Line::from(right).alignment(Alignment::Right));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    if page.kind == PageKind::NowPlaying {
+        draw_now_playing(f, app, img, inner);
+        return;
+    }
+    let mut list = inner;
+    // Search box.
+    if page.kind == PageKind::Tab(Tab::Search) {
+        let editing = app.input == Some(Input::Search);
+        let style = if editing { Style::default().fg(Color::White) } else { Style::default().fg(DIM) };
+        let text = if app.search_text.is_empty() && !editing { "press / to search".to_string() } else { app.search_text.clone() };
+        let buf = f.buffer_mut();
+        let x = put(buf, list.x + 1, list.y, "/ ", 2, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+        let end = put(buf, x, list.y, &text, list.width.saturating_sub(4), style);
+        if editing {
+            put(buf, end, list.y, "█", 1, Style::default().fg(ACCENT));
+        }
+        list.y += 2;
+        list.height = list.height.saturating_sub(2);
+    } else if !page.subtitle.is_empty() && list.height > 4 {
+        put(f.buffer_mut(), list.x + 1, list.y, &page.subtitle, list.width.saturating_sub(2), Style::default().fg(DIM));
+        list.y += 1;
+        list.height = list.height.saturating_sub(1);
+    }
+    // Filter line.
+    if let Some(filter) = &page.filter {
+        list.height = list.height.saturating_sub(1);
+        let y = list.bottom();
+        let editing = app.input == Some(Input::Filter);
+        let buf = f.buffer_mut();
+        let x = put(buf, list.x + 1, y, "filter: ", 8, Style::default().fg(ACCENT));
+        let end = put(buf, x, y, filter, list.width.saturating_sub(12), Style::default());
+        if editing {
+            put(buf, end, y, "█", 1, Style::default().fg(ACCENT));
+        }
+        let n = format!("{} match{}", page.view.len(), if page.view.len() == 1 { "" } else { "es" });
+        put_right(buf, list.right().saturating_sub(1), y, &n, Style::default().fg(DIM));
+    }
+    if page.view.is_empty() {
+        let (msg, style) = if let Some(e) = &error {
+            (format!("error: {e}"), Style::default().fg(ERROR))
+        } else if loading || (!page.has_data && key.is_some()) {
+            (format!("loading {}…", key.as_ref().map(|k| k.label()).unwrap_or_default()), Style::default().fg(DIM))
+        } else if page.kind == PageKind::Tab(Tab::Search) && app.search_query.is_empty() {
+            ("Type a query, Enter searches (results also show while typing).".into(), Style::default().fg(DIM))
+        } else if page.kind == PageKind::Tab(Tab::Queue) {
+            ("Queue is empty: play a track or a playlist.".into(), Style::default().fg(DIM))
+        } else if page.filter.is_some() {
+            ("no matches".into(), Style::default().fg(DIM))
+        } else {
+            ("nothing here".into(), Style::default().fg(DIM))
+        };
+        if list.height > 0 {
+            put(f.buffer_mut(), list.x + 1, list.y, &msg, list.width.saturating_sub(2), style);
+        }
+        return;
+    }
+    // Position on the bottom border.
+    draw_list(f, app, img, list, focused, inner.bottom());
+}
+
+fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused: bool, pos_y: u16) {
+    let first = app.top_mut().scroll_into_view(area.height);
+    let app = &*app;
+    let page = app.top();
+    let playing_id = app.current_track().map(|t| t.id.as_str());
+    // Every row there is liked: no hearts.
+    let show_liked = page.kind != PageKind::Tab(Tab::Liked);
+    let mut y = area.y;
+    for vi in first..page.view.len() {
+        let item = &page.items[page.view[vi]];
+        let h = item.height();
+        if y + h > area.bottom() {
+            break;
+        }
+        let row = Rect::new(area.x, y, area.width, h);
+        let selected = vi == page.sel;
+        match item {
+            Item::Header(t) => {
+                put(f.buffer_mut(), row.x + 1, y, t, row.width.saturating_sub(2), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+            }
+            Item::Info(t) => {
+                put(f.buffer_mut(), row.x + 1, y, t, row.width.saturating_sub(2), Style::default().fg(DIM));
+            }
+            Item::Track { track, role, note } => {
+                let playing = playing_id == Some(track.id.as_str()) && !matches!(role, TrackRole::Queued(_) | TrackRole::Upcoming(_));
+                let liked = show_liked && app.liked.contains(&track.id);
+                draw_track_row(f, img, row, track, selected, focused, playing, liked, *note);
+            }
+            Item::Context { info, played_at } => {
+                let cover = Cover { url: info.image_url.as_deref(), liked: info.context == ContextRef::Liked };
+                let text = draw_row_base(f, img, row, cover, selected, focused);
+                let buf = f.buffer_mut();
+                let age = played_at.map(format_age);
+                let right = match &age {
+                    Some(a) => put_right(buf, text.right().saturating_sub(1), y, a, Style::default().fg(FAINT)).saturating_sub(1),
+                    None => text.right(),
+                };
+                let w = right.saturating_sub(text.x);
+                put(buf, text.x, y, &info.title, w, Style::default().add_modifier(Modifier::BOLD));
+                put(buf, text.x, y + 1, &info.subtitle, w, Style::default().fg(DIM));
+            }
+        }
+        y += h;
+    }
+    // Scroll position.
+    if page.view.len() > 1 && area.height > 2 {
+        let pos = format!("{}/{}", page.sel + 1, page.view.len());
+        let buf = f.buffer_mut();
+        if pos_y < buf.area.bottom() {
+            put_right(buf, area.right().saturating_sub(1), pos_y, &format!(" {pos} "), Style::default().fg(FAINT));
+        }
+    }
+}
+
+struct Cover<'a> {
+    url: Option<&'a str>,
+    liked: bool,
+}
+
+/// Selection background, cover (or placeholder); returns the text area.
+fn draw_row_base(f: &mut Frame, img: &mut Images, row: Rect, cover: Cover<'_>, selected: bool, focused: bool) -> Rect {
+    let cols = if img.enabled { img.row_cols } else { 0 };
+    let text = Rect::new(row.x + cols + 2, row.y, row.width.saturating_sub(cols + 2), row.height);
+    if selected {
+        let bg = if focused { SEL_FOCUSED } else { SEL_UNFOCUSED };
+        f.buffer_mut().set_style(Rect::new(text.x.saturating_sub(1), row.y, text.width + 1, row.height), Style::default().bg(bg));
+        if focused {
+            let buf = f.buffer_mut();
+            for dy in 0..row.height {
+                buf.set_stringn(row.x, row.y + dy, "▌", 1, Style::default().fg(ACCENT));
+            }
+        }
+    }
+    if cols > 0 {
+        let rect = Rect::new(row.x + 1, row.y, cols, row.height);
+        draw_cover(f, img, rect, cover, img.row_size);
+    }
+    text
+}
+
+fn draw_cover(f: &mut Frame, img: &mut Images, rect: Rect, cover: Cover<'_>, size: CoverSize) {
+    if let Some(url) = cover.url
+        && let Some(p) = img.get(url, size, rect.width, rect.height)
+    {
+        let s = p.size();
+        let x = rect.x + rect.width.saturating_sub(s.width) / 2;
+        let y = rect.y + rect.height.saturating_sub(s.height) / 2;
+        f.render_widget(Image::new(p), Rect::new(x, y, s.width.min(rect.width), s.height.min(rect.height)));
+        return;
+    }
+    let (bg, glyph, fg) = if cover.liked { (LIKED_BG, "♥", Color::White) } else { (PLACEHOLDER, "♪", FAINT) };
+    let buf = f.buffer_mut();
+    buf.set_style(rect, Style::default().bg(bg));
+    let cy = rect.y + rect.height.saturating_sub(1) / 2;
+    buf.set_stringn(rect.x + rect.width.saturating_sub(1) / 2, cy, glyph, 1, Style::default().fg(fg).bg(bg));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_track_row(f: &mut Frame, img: &mut Images, row: Rect, t: &Track, selected: bool, focused: bool, playing: bool, liked: bool, note: Option<&str>) {
+    let text = draw_row_base(f, img, row, Cover { url: t.image_url.as_deref(), liked: false }, selected, focused);
+    let buf = f.buffer_mut();
+    let y = row.y;
+    let dur = if t.duration_ms > 0 { format_ms(t.duration_ms) } else { String::new() };
+    let right = put_right(buf, text.right().saturating_sub(1), y, &dur, Style::default().fg(DIM));
+    let mut avail = right.saturating_sub(text.x + 1);
+    // Wide: album as a column on the first line.
+    if text.width >= 70 {
+        let album_w = text.width * 30 / 100;
+        let ax = right.saturating_sub(album_w + 2);
+        put(buf, ax, y, &t.album, album_w, Style::default().fg(DIM));
+        avail = ax.saturating_sub(text.x + 2);
+    }
+    let mut x = text.x;
+    let title_style = if playing { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().add_modifier(Modifier::BOLD) };
+    if playing {
+        x = put(buf, x, y, "▶ ", 2, Style::default().fg(ACCENT));
+        avail = avail.saturating_sub(2);
+    }
+    let heart = if liked { 2 } else { 0 };
+    let end = put(buf, x, y, &t.title, avail.saturating_sub(heart), title_style);
+    if liked {
+        put(buf, end + 1, y, "♥", 1, Style::default().fg(ACCENT));
+    }
+    let mut second = t.artists.clone();
+    if text.width < 70 && !t.album.is_empty() {
+        second.push_str(" · ");
+        second.push_str(&t.album);
+    }
+    let mut w = text.width.saturating_sub(1);
+    if let Some(n) = note {
+        let nx = put_right(buf, text.right().saturating_sub(1), y + 1, n, Style::default().fg(FAINT));
+        w = nx.saturating_sub(text.x + 1);
+    }
+    put(buf, text.x, y + 1, &second, w, Style::default().fg(DIM));
+}
+
+// --- now playing ---
+
+fn draw_now_playing(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
+    let Some(t) = app.current_track().cloned() else {
+        put(f.buffer_mut(), area.x + 1, area.y, "Nothing playing.", area.width.saturating_sub(2), Style::default().fg(DIM));
+        return;
+    };
+    // Big cover: as tall as fits, at most ~half the width.
+    let mut text = area;
+    if img.enabled && area.width >= 50 && area.height >= 6 {
+        let per_row = img.row_cols as f32 / 2.0;
+        let mut rows = area.height.saturating_sub(1);
+        let mut cols = (rows as f32 * per_row).round() as u16;
+        let max_cols = area.width * 55 / 100;
+        if cols > max_cols {
+            cols = max_cols;
+            rows = (cols as f32 / per_row).floor() as u16;
+        }
+        let rect = Rect::new(area.x + 1, area.y, cols, rows);
+        draw_cover(f, img, rect, Cover { url: t.image_url.as_deref(), liked: false }, CoverSize::Large);
+        text = Rect::new(rect.right() + 3, area.y, area.width.saturating_sub(cols + 4), area.height);
+    }
+    let buf = f.buffer_mut();
+    let w = text.width.saturating_sub(1);
+    let mut y = text.y;
+    put(buf, text.x, y, &t.title, w, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    y += 1;
+    put(buf, text.x, y, &t.artists, w, Style::default());
+    y += 1;
+    put(buf, text.x, y, &t.album, w, Style::default().fg(DIM));
+    y += 2;
+    let lyr = Rect::new(text.x, y, text.width, text.bottom().saturating_sub(y));
+    if lyr.height == 0 {
+        return;
+    }
+    match app.lyrics.get(&t.id) {
+        None | Some(LyricsState::Loading) => {
+            put(buf, lyr.x, lyr.y, "loading lyrics…", w, Style::default().fg(DIM));
+        }
+        Some(LyricsState::Failed(e)) => {
+            put(buf, lyr.x, lyr.y, &format!("lyrics: {e}"), w, Style::default().fg(ERROR));
+        }
+        Some(LyricsState::Ready(None)) => {
+            put(buf, lyr.x, lyr.y, "No lyrics for this track.", w, Style::default().fg(DIM));
+        }
+        Some(LyricsState::Ready(Some(l))) => {
+            let pos = app.position_ms();
+            let current = if l.synced { l.lines.iter().rposition(|x| x.start_ms <= pos) } else { None };
+            let h = lyr.height as usize;
+            let start = match current {
+                Some(c) => c.saturating_sub(h / 3),
+                None => 0,
+            };
+            for (i, line) in l.lines.iter().enumerate().skip(start).take(h) {
+                let style = match current {
+                    Some(c) if c == i => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    Some(c) if i < c => Style::default().fg(FAINT),
+                    _ => Style::default(),
+                };
+                let words = if line.words.trim().is_empty() { "♪" } else { line.words.as_str() };
+                put(buf, lyr.x, lyr.y + (i - start) as u16, words, w, style);
+            }
+            if !l.synced {
+                put_right(buf, lyr.right().saturating_sub(1), lyr.bottom().saturating_sub(1), "(not synced)", Style::default().fg(FAINT));
+            }
+        }
+    }
+}
+
+// --- bar ---
+
+fn draw_bar(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
+    let focused = app.focus == Pane::Player;
+    let b = block(" Now Playing ", focused);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    let Some(t) = app.current_track().cloned() else {
+        let msg = if app.ctl.is_none() { "starting the player…" } else { "Nothing playing. Enter plays a track, P plays a playlist/album." };
+        put(f.buffer_mut(), inner.x + 1, inner.y, msg, inner.width.saturating_sub(2), Style::default().fg(DIM));
+        return;
+    };
+    let mut tx = inner.x + 1;
+    if img.enabled && inner.height >= 2 {
+        let rows = inner.height;
+        let cols = img.row_cols * rows / 2;
+        draw_cover(f, img, Rect::new(inner.x + 1, inner.y, cols, rows), Cover { url: t.image_url.as_deref(), liked: false }, CoverSize::Medium);
+        tx = inner.x + cols + 3;
+    }
+    let w = inner.right().saturating_sub(tx + 1);
+    let buf = f.buffer_mut();
+    let y = inner.y;
+    let liked = app.liked.contains(&t.id);
+    let end = put(buf, tx, y, &t.title, w.saturating_sub(2), Style::default().add_modifier(Modifier::BOLD));
+    if liked {
+        put(buf, end + 1, y, "♥", 1, Style::default().fg(ACCENT));
+    }
+    put(buf, tx, y + 1, &format!("{} · {}", t.artists, t.album), w, Style::default().fg(DIM));
+    if inner.height >= 3 {
+        let pos = app.position_ms();
+        let dur = if app.status.duration_ms > 0 { app.status.duration_ms } else { t.duration_ms };
+        let (l, r) = (format_ms(pos), format_ms(dur));
+        let bar_w = w.saturating_sub(l.width() as u16 + r.width() as u16 + 2) as usize;
+        let done = if dur > 0 { ((pos as f64 / dur as f64) * bar_w as f64).round() as usize } else { 0 }.min(bar_w);
+        let x = put(buf, tx, y + 2, &l, 10, Style::default().fg(DIM)) + 1;
+        let x = put(buf, x, y + 2, &"━".repeat(done), done as u16, Style::default().fg(ACCENT));
+        let x = put(buf, x, y + 2, &"─".repeat(bar_w - done), (bar_w - done) as u16, Style::default().fg(FAINT));
+        put(buf, x + 1, y + 2, &r, 10, Style::default().fg(DIM));
+    }
+    if inner.height >= 4
+        && let Some(ctl) = &app.ctl
+    {
+        let q = &ctl.queue;
+        let state = match app.status.state {
+            PlayState::Playing => Span::styled("▶ playing", Style::default().fg(ACCENT)),
+            PlayState::Paused => Span::styled("⏸ paused", Style::default().fg(Color::Yellow)),
+            PlayState::Loading => Span::styled("… loading", Style::default().fg(DIM)),
+            PlayState::Stopped => Span::styled("■ stopped", Style::default().fg(DIM)),
+        };
+        let on = |b: bool| if b { Style::default().fg(ACCENT) } else { Style::default().fg(FAINT) };
+        let repeat = match q.repeat() {
+            Repeat::Off => "repeat off",
+            Repeat::Context => "repeat all",
+            Repeat::Track => "repeat one",
+        };
+        let mut spans = vec![
+            state,
+            Span::raw("   "),
+            Span::styled(if q.shuffle() { "shuffle on" } else { "shuffle off" }, on(q.shuffle())),
+            Span::raw("   "),
+            Span::styled(repeat, on(q.repeat() != Repeat::Off)),
+            Span::raw("   "),
+            Span::styled(format!("vol {}%", ctl.player().volume()), Style::default().fg(DIM)),
+        ];
+        if let Some(c) = q.context() {
+            spans.push(Span::raw("   "));
+            spans.push(Span::styled(format!("from {}", c.title), Style::default().fg(FAINT)));
+        }
+        buf.set_line(tx, y + 3, &Line::from(spans), w);
+    }
+}
+
+// --- status line, help ---
+
+fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
+    let buf = f.buffer_mut();
+    let mut right = String::from("? help");
+    if let Some(u) = &app.username {
+        right.push_str(&format!(" · {u}"));
+    }
+    if img.enabled {
+        right.push_str(&format!(" · {}", img.protocol_name()));
+    }
+    let rx = put_right(buf, area.right().saturating_sub(1), area.y, &right, Style::default().fg(FAINT));
+    let w = rx.saturating_sub(area.x + 2);
+    let pending = app.keymap.pending();
+    if let Some(n) = &app.notice {
+        put(buf, area.x + 1, area.y, &n.text, w, Style::default().fg(if n.error { ERROR } else { Color::Gray }));
+    } else if !pending.is_empty() {
+        put(buf, area.x + 1, area.y, &format!("{}…", format_keys(pending)), w, Style::default().fg(Color::Gray));
+    } else if let Some(mode) = app.input {
+        let hint = match mode {
+            Input::Search => "typing: Enter search · Esc/↓ results · Ctrl+h/j/k/l move focus",
+            Input::Filter => "filter: Enter keep · Esc clear",
+        };
+        put(buf, area.x + 1, area.y, hint, w, Style::default().fg(DIM));
+    } else if let Some(e) = &app.connect_error {
+        put(buf, area.x + 1, area.y, &format!("offline: {e}"), w, Style::default().fg(ERROR));
+    }
+}
+
+pub fn help_lines(app: &App) -> Vec<(String, &'static str)> {
+    Action::ALL
+        .iter()
+        .map(|&a| {
+            let keys = app.keymap.keys_for(a);
+            (if keys.is_empty() { "(unbound)".to_string() } else { keys.join(" ") }, a.description())
+        })
+        .collect()
+}
+
+fn draw_help(f: &mut Frame, app: &App, scroll: usize, area: Rect) {
+    let w = area.width.saturating_sub(8).min(84);
+    let h = area.height.saturating_sub(4);
+    let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    f.render_widget(Clear, rect);
+    let b = block(" Keys (j/k scroll, Esc close) ", true);
+    let inner = b.inner(rect);
+    f.render_widget(b, rect);
+    let lines = help_lines(app);
+    let buf = f.buffer_mut();
+    let scroll = scroll.min(lines.len().saturating_sub(inner.height as usize));
+    for (i, (keys, desc)) in lines.iter().skip(scroll).take(inner.height as usize).enumerate() {
+        let y = inner.y + i as u16;
+        put(buf, inner.x + 1, y, keys, 20, Style::default().fg(ACCENT));
+        put(buf, inner.x + 23, y, desc, inner.width.saturating_sub(24), Style::default());
+    }
+}
