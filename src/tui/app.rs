@@ -1,0 +1,1150 @@
+//! TUI state and behaviour: focus, page stack, loading (cache first, then network), keys →
+//! actions, playback through the controller. Rendering lives in `ui`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyEvent, KeyEventKind};
+use ratatui::layout::Rect;
+use ratatui_image::protocol::Protocol;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use super::focus::{self, Dir, Pane};
+use super::images::ImgKey;
+use super::keys::{Action, Chord, Code, Feed, Keymap};
+use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, Tab, TrackRole};
+use crate::controller::Controller;
+use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
+use crate::player::{PlayState, PlayerEvent, Status};
+use crate::spotify::Spotify;
+
+/// Network refresh of a page at most this often (R forces it).
+const REFRESH_AFTER: Duration = Duration::from_secs(300);
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
+const SEEK_STEP_MS: u64 = 5_000;
+const VOLUME_STEP: u8 = 5;
+
+pub enum Msg {
+    Loaded { key: DataKey, result: Result<Data, String>, from_cache: bool, ms: u64 },
+    Cover { key: ImgKey, result: Result<Protocol, String>, ms: u64 },
+    /// Tracks of a context resolved: play them.
+    Play { info: Option<ContextInfo>, tracks: Vec<Track>, start: usize },
+    PlayFailed(String),
+    Lyrics { track_id: String, result: Result<Option<Lyrics>, String> },
+    LikeDone { track: Track, liked: bool, result: Result<(), String> },
+    Connected(Result<String, String>),
+}
+
+pub enum LyricsState {
+    Loading,
+    Ready(Option<Lyrics>),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Search,
+    Filter,
+}
+
+pub struct Notice {
+    pub text: String,
+    pub error: bool,
+    pub until: Instant,
+}
+
+pub struct App {
+    pub sp: Arc<Spotify>,
+    pub ctl: Option<Controller>,
+    tx: mpsc::UnboundedSender<Msg>,
+    pub keymap: Keymap,
+    pub focus: Pane,
+    /// Pane rectangles of the last frame (spatial focus).
+    pub panes: Vec<(Pane, Rect)>,
+    pub stack: Vec<Page>,
+    pub nav_sel: usize,
+    pub lib_sel: usize,
+    pub lib_offset: usize,
+    pub data: HashMap<DataKey, Data>,
+    pub loading: HashSet<DataKey>,
+    pub errors: HashMap<DataKey, String>,
+    refreshed: HashMap<DataKey, Instant>,
+    cache_tried: HashSet<DataKey>,
+    pub input: Option<Input>,
+    pub search_text: String,
+    /// The query the Search tab shows results for.
+    pub search_query: String,
+    pub search_due: Option<Instant>,
+    pub liked: HashSet<String>,
+    pub notice: Option<Notice>,
+    pub help: Option<usize>,
+    pub status: Status,
+    /// When `status` was last updated (position interpolation).
+    pub status_at: Instant,
+    pub lyrics: HashMap<String, LyricsState>,
+    pub username: Option<String>,
+    pub connect_error: Option<String>,
+    memory: SelectionMemory,
+    pub quit: bool,
+    pub dirty: bool,
+    /// Last sidebar pane focused (Back at the root goes there).
+    last_side: Pane,
+}
+
+fn now_ms(t: Instant) -> u64 {
+    t.elapsed().as_millis() as u64
+}
+
+impl App {
+    pub fn new(sp: Arc<Spotify>, keymap: Keymap, tx: mpsc::UnboundedSender<Msg>) -> Self {
+        let username = sp.cached_username();
+        Self {
+            sp,
+            ctl: None,
+            tx,
+            keymap,
+            focus: Pane::Main,
+            panes: Vec::new(),
+            stack: vec![Page::new(PageKind::Tab(Tab::Home))],
+            nav_sel: 0,
+            lib_sel: 0,
+            lib_offset: 0,
+            data: HashMap::new(),
+            loading: HashSet::new(),
+            errors: HashMap::new(),
+            refreshed: HashMap::new(),
+            cache_tried: HashSet::new(),
+            input: None,
+            search_text: String::new(),
+            search_query: String::new(),
+            search_due: None,
+            liked: HashSet::new(),
+            notice: None,
+            help: None,
+            status: Status::default(),
+            status_at: Instant::now(),
+            lyrics: HashMap::new(),
+            username,
+            connect_error: None,
+            memory: SelectionMemory::new(),
+            quit: false,
+            dirty: true,
+            last_side: Pane::Nav,
+        }
+    }
+
+    // --- startup ---
+
+    /// Cached snapshots needed for the first frame (Home + sidebar playlists): one small file
+    /// read each, no network.
+    pub fn load_startup_cache(&mut self) {
+        let t = Instant::now();
+        let recent = self.sp.cached_recent();
+        if !recent.is_empty() {
+            self.data.insert(DataKey::Recent, Data::Recent(recent));
+        }
+        if let Some(p) = self.sp.cached_playlists() {
+            self.data.insert(DataKey::Playlists, Data::Playlists(p));
+        }
+        self.cache_tried.extend([DataKey::Recent, DataKey::Playlists]);
+        self.rebuild_pages(&DataKey::Recent);
+        debug!("startup snapshots read in {} ms", now_ms(t));
+    }
+
+    /// Connect and refresh what's on screen, in the background.
+    pub fn start_background(&mut self) {
+        let (sp, tx) = (self.sp.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let r = sp.connect().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Connected(r));
+        });
+        self.ensure(DataKey::Recent, false);
+        self.ensure(DataKey::Playlists, false);
+        // Liked: the ♥ marks and the Liked tab.
+        self.ensure(DataKey::Liked, false);
+    }
+
+    // --- data ---
+
+    /// Make `key` available: the cached snapshot (off-thread) when not loaded yet, then a
+    /// network refresh unless one ran recently (`force`: always).
+    pub fn ensure(&mut self, key: DataKey, force: bool) {
+        if !self.data.contains_key(&key) && self.cache_tried.insert(key.clone()) {
+            let (sp, tx, k) = (self.sp.clone(), self.tx.clone(), key.clone());
+            tokio::task::spawn_blocking(move || {
+                let t = Instant::now();
+                if let Some(d) = cached(&sp, &k) {
+                    let _ = tx.send(Msg::Loaded { key: k, result: Ok(d), from_cache: true, ms: now_ms(t) });
+                }
+            });
+        }
+        let fresh = self.refreshed.get(&key).is_some_and(|t| t.elapsed() < REFRESH_AFTER);
+        if self.loading.contains(&key) || (fresh && !force) {
+            return;
+        }
+        self.loading.insert(key.clone());
+        self.refreshed.insert(key.clone(), Instant::now());
+        let (sp, tx) = (self.sp.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let t = Instant::now();
+            let result = fetch(&sp, &key).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Loaded { key, result, from_cache: false, ms: now_ms(t) });
+        });
+        self.dirty = true;
+    }
+
+    fn on_loaded(&mut self, key: DataKey, result: Result<Data, String>, from_cache: bool, ms: u64) {
+        if !from_cache {
+            self.loading.remove(&key);
+        }
+        match result {
+            Ok(data) => {
+                if from_cache && self.data.contains_key(&key) {
+                    debug!("{}: snapshot after the network result, ignored", key.label());
+                    return;
+                }
+                debug!("{}: loaded ({}) in {ms} ms", key.label(), if from_cache { "snapshot" } else { "network" });
+                self.errors.remove(&key);
+                if key == DataKey::Liked
+                    && let Data::Tracks(t) = &data
+                {
+                    self.liked = t.iter().map(|t| t.id.clone()).collect();
+                }
+                self.data.insert(key.clone(), data);
+                self.rebuild_pages(&key);
+            }
+            Err(e) => {
+                warn!("loading {} failed: {e}", key.label());
+                self.errors.insert(key.clone(), e.clone());
+                if !self.data.contains_key(&key) {
+                    // Keep the error visible on the page; there's nothing else to show.
+                    for p in &mut self.stack {
+                        if p.data_key().as_ref() == Some(&key) {
+                            p.has_data = false;
+                        }
+                    }
+                }
+                self.notify(format!("{}: {e}", key.label()), true);
+            }
+        }
+    }
+
+    /// Re-build every open page that shows `key`.
+    fn rebuild_pages(&mut self, key: &DataKey) {
+        let Some(data) = self.data.get(key) else { return };
+        for p in &mut self.stack {
+            let pk = match &p.kind {
+                PageKind::Tab(Tab::Search) => (!self.search_query.is_empty()).then(|| DataKey::Search(self.search_query.clone())),
+                _ => p.data_key(),
+            };
+            if pk.as_ref() == Some(key) {
+                let (items, tracks, ctx, sub) = pages::build(&p.kind, data);
+                let ctx = match &p.kind {
+                    PageKind::Tab(Tab::Search) => Some(search_ctx(&self.search_query)),
+                    _ => ctx,
+                };
+                let keep = self.memory.get(&p.memory_key()).cloned().filter(|_| !p.has_data);
+                p.set_items(items, tracks, ctx, keep);
+                p.subtitle = sub;
+            }
+        }
+        if *key == DataKey::Playlists {
+            self.lib_sel = self.lib_sel.min(self.library_len().saturating_sub(1));
+        }
+        self.dirty = true;
+    }
+
+    pub fn library(&self) -> &[Playlist] {
+        match self.data.get(&DataKey::Playlists) {
+            Some(Data::Playlists(p)) => p,
+            _ => &[],
+        }
+    }
+
+    /// Sidebar list: Liked Songs, then the playlists.
+    pub fn library_len(&self) -> usize {
+        1 + self.library().len()
+    }
+
+    fn library_info(&self, i: usize) -> ContextInfo {
+        if i == 0 { ContextInfo::liked() } else { self.library()[i - 1].info() }
+    }
+
+    // --- messages ---
+
+    pub fn on_msg(&mut self, msg: Msg, images: &mut super::images::Images) {
+        match msg {
+            Msg::Loaded { key, result, from_cache, ms } => self.on_loaded(key, result, from_cache, ms),
+            Msg::Cover { key, result, ms } => {
+                images.loaded(key, result, ms);
+                self.dirty = true;
+            }
+            Msg::Play { info, tracks, start } => self.play(info, tracks, start),
+            Msg::PlayFailed(e) => self.notify(e, true),
+            Msg::Lyrics { track_id, result } => {
+                let state = match result {
+                    Ok(l) => LyricsState::Ready(l),
+                    Err(e) => {
+                        warn!("lyrics {track_id}: {e}");
+                        LyricsState::Failed(e)
+                    }
+                };
+                self.lyrics.insert(track_id, state);
+                self.dirty = true;
+            }
+            Msg::LikeDone { track, liked, result } => match result {
+                Ok(()) => {
+                    if let Some(l) = self.sp.cached_liked() {
+                        self.data.insert(DataKey::Liked, Data::Tracks(l));
+                        self.rebuild_pages(&DataKey::Liked);
+                    }
+                }
+                Err(e) => {
+                    // Undo the optimistic mark.
+                    if liked {
+                        self.liked.remove(&track.id);
+                    } else {
+                        self.liked.insert(track.id.clone());
+                    }
+                    self.notify(e, true);
+                }
+            },
+            Msg::Connected(r) => {
+                match r {
+                    Ok(u) => {
+                        self.username = Some(u);
+                        self.connect_error = None;
+                    }
+                    Err(e) => {
+                        warn!("connect failed: {e}");
+                        self.notify(format!("offline: {e}"), true);
+                        self.connect_error = Some(e);
+                    }
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn on_player(&mut self, ev: &PlayerEvent) {
+        if let Some(ctl) = &self.ctl {
+            self.status = ctl.player().status().borrow().clone();
+            self.status_at = Instant::now();
+        }
+        if let PlayerEvent::Error { track_id, message } = ev {
+            self.notify(format!("can't play {track_id}: {message}"), true);
+        }
+        if !matches!(ev, PlayerEvent::Playing { .. }) || self.top().kind == PageKind::Tab(Tab::Queue) {
+            self.refresh_queue_page();
+        }
+        self.dirty = true;
+    }
+
+    /// Position now, interpolated between the engine's ticks.
+    pub fn position_ms(&self) -> u64 {
+        let p = self.status.position_ms;
+        let p = if self.status.state == PlayState::Playing { p + self.status_at.elapsed().as_millis() as u64 } else { p };
+        if self.status.duration_ms > 0 { p.min(self.status.duration_ms) } else { p }
+    }
+
+    pub fn playing(&self) -> bool {
+        self.status.state == PlayState::Playing
+    }
+
+    pub fn current_track(&self) -> Option<&Track> {
+        self.ctl.as_ref()?.queue.current()
+    }
+
+    pub fn notify(&mut self, text: String, error: bool) {
+        let keep = if error { Duration::from_secs(15) } else { Duration::from_secs(4) };
+        self.notice = Some(Notice { text, error, until: Instant::now() + keep });
+        self.dirty = true;
+    }
+
+    /// Earliest time something on screen changes without an event (progress, notice expiry,
+    /// debounced search).
+    pub fn next_deadline(&self, last_draw: Instant) -> Option<Instant> {
+        let mut d: Option<Instant> = None;
+        let mut take = |t: Instant| d = Some(d.map_or(t, |x: Instant| x.min(t)));
+        if self.playing() || self.status.state == PlayState::Loading {
+            take(last_draw + Duration::from_millis(250));
+        }
+        if let Some(n) = &self.notice {
+            take(n.until);
+        }
+        if let Some(s) = self.search_due {
+            take(s);
+        }
+        d
+    }
+
+    pub fn on_timer(&mut self) {
+        let now = Instant::now();
+        if self.notice.as_ref().is_some_and(|n| n.until <= now) {
+            self.notice = None;
+        }
+        if self.search_due.is_some_and(|t| t <= now) {
+            self.search_due = None;
+            self.run_search(false);
+        }
+        self.dirty = true;
+    }
+
+    /// Before drawing: fetch what the visible page needs (lyrics).
+    pub fn prepare(&mut self) {
+        if self.top().kind == PageKind::NowPlaying
+            && let Some(t) = self.current_track().cloned()
+            && !self.lyrics.contains_key(&t.id)
+        {
+            self.lyrics.insert(t.id.clone(), LyricsState::Loading);
+            if self.lyrics.len() > 50 {
+                self.lyrics.retain(|_, s| matches!(s, LyricsState::Loading));
+                self.lyrics.insert(t.id.clone(), LyricsState::Loading);
+            }
+            let (sp, tx) = (self.sp.clone(), self.tx.clone());
+            tokio::spawn(async move {
+                let result = sp.lyrics(&t.id).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Msg::Lyrics { track_id: t.id, result });
+            });
+        }
+    }
+
+    // --- pages ---
+
+    pub fn top(&self) -> &Page {
+        self.stack.last().expect("page stack is never empty")
+    }
+
+    pub fn top_mut(&mut self) -> &mut Page {
+        self.stack.last_mut().expect("page stack is never empty")
+    }
+
+    pub fn root_tab(&self) -> Tab {
+        match self.stack[0].kind {
+            PageKind::Tab(t) => t,
+            _ => Tab::Home,
+        }
+    }
+
+    fn remember(&mut self, page_index: usize) {
+        let p = &self.stack[page_index];
+        if let Some(k) = p.selected_key() {
+            self.memory.insert(p.memory_key(), k);
+        }
+    }
+
+    /// A new page with whatever data is there already; loads the rest.
+    fn make_page(&mut self, kind: PageKind) -> Page {
+        let mut page = Page::new(kind);
+        let key = match &page.kind {
+            PageKind::Tab(Tab::Search) => (!self.search_query.is_empty()).then(|| DataKey::Search(self.search_query.clone())),
+            _ => page.data_key(),
+        };
+        if let Some(key) = &key
+            && let Some(data) = self.data.get(key)
+        {
+            let (items, tracks, ctx, sub) = pages::build(&page.kind, data);
+            let ctx = if page.kind == PageKind::Tab(Tab::Search) { Some(search_ctx(&self.search_query)) } else { ctx };
+            let keep = self.memory.get(&page.memory_key()).cloned();
+            page.set_items(items, tracks, ctx, keep);
+            page.subtitle = sub;
+        }
+        if page.kind == PageKind::Tab(Tab::Queue) {
+            self.fill_queue_page(&mut page);
+        }
+        if let Some(key) = key
+            && !matches!(key, DataKey::Search(_))
+        {
+            self.ensure(key, false);
+        }
+        page
+    }
+
+    pub fn switch_tab(&mut self, tab: Tab) {
+        self.remember(0);
+        let page = self.make_page(PageKind::Tab(tab));
+        self.stack = vec![page];
+        self.nav_sel = tab.index();
+        self.focus = Pane::Main;
+        self.input = None;
+        debug!("tab {}", tab.title());
+        self.dirty = true;
+    }
+
+    fn open_context(&mut self, info: ContextInfo, replace: bool) {
+        if info.context == ContextRef::Liked {
+            self.switch_tab(Tab::Liked);
+            return;
+        }
+        if let ContextRef::Search(q) = &info.context {
+            self.search_query = q.clone();
+            self.search_text = q.clone();
+            self.switch_tab(Tab::Search);
+            return;
+        }
+        debug!("open {}", info.context.key());
+        let page = self.make_page(PageKind::Context(info));
+        if replace {
+            self.remember(0);
+            self.stack = vec![page];
+        } else {
+            let last = self.stack.len() - 1;
+            self.remember(last);
+            self.stack.push(page);
+        }
+        self.focus = Pane::Main;
+        self.dirty = true;
+    }
+
+    fn back(&mut self) -> bool {
+        if self.stack.len() <= 1 {
+            return false;
+        }
+        let last = self.stack.len() - 1;
+        self.remember(last);
+        self.stack.pop();
+        // The page below may be stale (e.g. liked changed): rebuild from data.
+        if let Some(key) = self.top().data_key() {
+            self.rebuild_pages(&key);
+        }
+        if self.top().kind == PageKind::Tab(Tab::Queue) {
+            self.refresh_queue_page();
+        }
+        self.dirty = true;
+        true
+    }
+
+    fn toggle_now_playing(&mut self) {
+        if self.top().kind == PageKind::NowPlaying {
+            self.back();
+        } else {
+            let page = self.make_page(PageKind::NowPlaying);
+            self.stack.push(page);
+            self.focus = Pane::Main;
+        }
+        self.dirty = true;
+    }
+
+    fn fill_queue_page(&self, page: &mut Page) {
+        if let Some(ctl) = &self.ctl {
+            let (items, sub) = pages::queue_items(&ctl.queue);
+            page.set_items(items, vec![], None, None);
+            page.subtitle = sub;
+        } else {
+            page.subtitle = "player starting".into();
+        }
+    }
+
+    fn refresh_queue_page(&mut self) {
+        if let Some(i) = self.stack.iter().position(|p| p.kind == PageKind::Tab(Tab::Queue)) {
+            let mut page = std::mem::replace(&mut self.stack[i], Page::new(PageKind::NowPlaying));
+            self.fill_queue_page(&mut page);
+            self.stack[i] = page;
+        }
+    }
+
+    // --- search ---
+
+    fn start_search_input(&mut self) {
+        if self.root_tab() != Tab::Search || self.stack.len() > 1 {
+            self.switch_tab(Tab::Search);
+        }
+        self.focus = Pane::Main;
+        self.input = Some(Input::Search);
+        self.keymap.clear_pending();
+        self.dirty = true;
+    }
+
+    fn run_search(&mut self, now: bool) {
+        let q = self.search_text.trim().to_string();
+        if q.is_empty() || (q == self.search_query && !now) {
+            return;
+        }
+        info!("search {q:?}");
+        self.search_query = q.clone();
+        let key = DataKey::Search(q);
+        if self.data.contains_key(&key) {
+            self.rebuild_pages(&key);
+        } else {
+            // Show "searching" instead of the previous results.
+            for p in &mut self.stack {
+                if p.kind == PageKind::Tab(Tab::Search) {
+                    p.set_items(vec![], vec![], None, None);
+                    p.has_data = false;
+                }
+            }
+        }
+        self.ensure(key, now);
+    }
+
+    // --- keys ---
+
+    pub fn on_key(&mut self, ev: KeyEvent) {
+        if ev.kind == KeyEventKind::Release {
+            return;
+        }
+        let Some(ch) = Chord::from_event(&ev) else { return };
+        self.dirty = true;
+        if self.help.is_some() {
+            self.help_key(ch);
+            return;
+        }
+        if let Some(mode) = self.input {
+            self.input_key(mode, ch);
+            return;
+        }
+        match self.keymap.feed(ch) {
+            Feed::Action(a) => self.act(a),
+            Feed::Pending | Feed::Unbound => {}
+        }
+    }
+
+    fn help_key(&mut self, ch: Chord) {
+        let a = self.keymap.lookup(ch);
+        let scroll = self.help.unwrap_or(0);
+        match a {
+            Some(Action::Down) => self.help = Some(scroll + 1),
+            Some(Action::Up) => self.help = Some(scroll.saturating_sub(1)),
+            Some(Action::HalfPageDown | Action::PageDown) => self.help = Some(scroll + 10),
+            Some(Action::HalfPageUp | Action::PageUp) => self.help = Some(scroll.saturating_sub(10)),
+            Some(Action::Help | Action::Cancel | Action::Quit | Action::Back) => self.help = None,
+            Some(a @ (Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight)) => {
+                self.help = None;
+                self.act(a);
+            }
+            _ => {}
+        }
+    }
+
+    /// Text input (search box, filter). Ctrl chords still reach the keymap (Ctrl+h/j/k/l focus
+    /// moves), except the line-editing ones.
+    fn input_key(&mut self, mode: Input, ch: Chord) {
+        let editing_ctrl = ch.ctrl && matches!(ch.code, Code::Char('w') | Code::Char('u'));
+        if (ch.ctrl || ch.alt) && !editing_ctrl {
+            if let Some(a) = self.keymap.lookup(ch) {
+                self.leave_input(mode, false);
+                self.act(a);
+            }
+            return;
+        }
+        let text = match mode {
+            Input::Search => &mut self.search_text,
+            Input::Filter => self.stack.last_mut().expect("stack").filter.get_or_insert_with(String::new),
+        };
+        let mut changed = false;
+        match ch.code {
+            Code::Esc => {
+                self.leave_input(mode, true);
+                return;
+            }
+            Code::Enter => {
+                self.leave_input(mode, false);
+                if mode == Input::Search {
+                    self.search_due = None;
+                    self.run_search(true);
+                }
+                return;
+            }
+            Code::Down | Code::Up | Code::Tab => {
+                self.leave_input(mode, false);
+                return;
+            }
+            Code::Backspace => {
+                if text.pop().is_none() && mode == Input::Filter {
+                    self.leave_input(mode, true);
+                    return;
+                }
+                changed = true;
+            }
+            Code::Char('w') if ch.ctrl => {
+                let trimmed = text.trim_end().len();
+                let cut = text[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
+                text.truncate(cut);
+                changed = true;
+            }
+            Code::Char('u') if ch.ctrl => {
+                text.clear();
+                changed = true;
+            }
+            Code::Char(c) => {
+                text.push(c);
+                changed = true;
+            }
+            _ => {}
+        }
+        if changed {
+            match mode {
+                Input::Search => {
+                    let n = self.search_text.trim().chars().count();
+                    self.search_due = (n >= 2).then(|| Instant::now() + SEARCH_DEBOUNCE);
+                }
+                Input::Filter => self.top_mut().refilter(),
+            }
+        }
+    }
+
+    fn leave_input(&mut self, mode: Input, cancel: bool) {
+        self.input = None;
+        if mode == Input::Filter && cancel {
+            let p = self.top_mut();
+            p.filter = None;
+            p.refilter();
+        } else if mode == Input::Filter && self.top().filter.as_deref() == Some("") {
+            self.top_mut().filter = None;
+        }
+        self.dirty = true;
+    }
+
+    fn act(&mut self, a: Action) {
+        use Action::*;
+        match a {
+            FocusLeft => self.move_focus(Dir::Left),
+            FocusDown => self.move_focus(Dir::Down),
+            FocusUp => self.move_focus(Dir::Up),
+            FocusRight => self.move_focus(Dir::Right),
+            Down => self.move_sel(1),
+            Up => self.move_sel(-1),
+            HalfPageDown => self.move_sel(self.page_rows() / 2),
+            HalfPageUp => self.move_sel(-(self.page_rows() / 2)),
+            PageDown => self.move_sel(self.page_rows()),
+            PageUp => self.move_sel(-self.page_rows()),
+            Top => self.move_sel(isize::MIN),
+            Bottom => self.move_sel(isize::MAX),
+            Activate => self.activate(false),
+            Open => self.activate(true),
+            Back => {
+                if self.focus == Pane::Main && !self.back() {
+                    self.focus = self.last_side;
+                }
+            }
+            PlaySelected => self.play_selected(),
+            Search => self.start_search_input(),
+            Filter => {
+                if self.focus == Pane::Main && self.top().kind != PageKind::NowPlaying {
+                    self.input = Some(Input::Filter);
+                    self.top_mut().filter.get_or_insert_with(String::new);
+                }
+            }
+            PlayPause => self.play_pause(),
+            Next => {
+                if let Some(c) = &mut self.ctl {
+                    c.next("key");
+                }
+            }
+            Previous => {
+                let pos = self.position_ms();
+                if let Some(c) = &mut self.ctl {
+                    c.previous(pos, "key");
+                }
+            }
+            SeekBack => self.seek(-(SEEK_STEP_MS as i64)),
+            SeekForward => self.seek(SEEK_STEP_MS as i64),
+            VolumeUp => self.volume(VOLUME_STEP as i16),
+            VolumeDown => self.volume(-(VOLUME_STEP as i16)),
+            Shuffle => {
+                if let Some(c) = &mut self.ctl {
+                    c.toggle_shuffle();
+                    let on = c.queue.shuffle();
+                    self.notify(format!("shuffle {}", if on { "on" } else { "off" }), false);
+                    self.refresh_queue_page();
+                }
+            }
+            Repeat => {
+                if let Some(c) = &mut self.ctl {
+                    let r = c.cycle_repeat();
+                    self.notify(format!("repeat {}", format!("{r:?}").to_lowercase()), false);
+                }
+            }
+            AddToQueue => self.add_selected_to_queue(),
+            RemoveFromQueue => self.remove_selected_from_queue(),
+            Like => match self.current_track().cloned() {
+                Some(t) => self.toggle_like(t),
+                None => self.notify("nothing playing".into(), false),
+            },
+            LikeSelected => match self.selected_track() {
+                Some(t) => self.toggle_like(t),
+                None => self.notify("select a track to like".into(), false),
+            },
+            NowPlaying => self.toggle_now_playing(),
+            GoAlbum => self.go_album(),
+            GoArtist => self.go_artist(),
+            GoContext => match self.ctl.as_ref().and_then(|c| c.queue.context().cloned()) {
+                Some(info) => self.open_context(info, false),
+                None => self.notify("not playing from a playlist/album".into(), false),
+            },
+            Refresh => self.refresh(),
+            TabHome => self.switch_tab(Tab::Home),
+            TabSearch => self.switch_tab(Tab::Search),
+            TabLiked => self.switch_tab(Tab::Liked),
+            TabPlaylists => self.switch_tab(Tab::Playlists),
+            TabAlbums => self.switch_tab(Tab::Albums),
+            TabArtists => self.switch_tab(Tab::Artists),
+            TabMadeForYou => self.switch_tab(Tab::MadeForYou),
+            TabQueue => self.switch_tab(Tab::Queue),
+            Help => self.help = Some(0),
+            Cancel => {
+                if self.focus == Pane::Main && self.top().filter.is_some() {
+                    let p = self.top_mut();
+                    p.filter = None;
+                    p.refilter();
+                }
+                self.notice = None;
+            }
+            Quit => self.quit = true,
+        }
+    }
+
+    fn move_focus(&mut self, dir: Dir) {
+        if let Some(p) = focus::neighbor(&self.panes, self.focus, dir) {
+            debug!("focus {:?} -> {p:?}", self.focus);
+            self.set_focus(p);
+        }
+    }
+
+    pub fn set_focus(&mut self, p: Pane) {
+        if matches!(p, Pane::Nav | Pane::Library) {
+            self.last_side = p;
+        }
+        if p == Pane::Nav {
+            self.nav_sel = self.root_tab().index();
+        }
+        self.focus = p;
+        self.dirty = true;
+    }
+
+    fn page_rows(&self) -> isize {
+        match self.focus {
+            Pane::Main => self.top().rows_per_page(),
+            Pane::Library => self.panes.iter().find(|(p, _)| *p == Pane::Library).map_or(10, |(_, r)| r.height.saturating_sub(2) as isize),
+            _ => 8,
+        }
+    }
+
+    fn move_sel(&mut self, delta: isize) {
+        match self.focus {
+            Pane::Main => {
+                let p = self.top_mut();
+                match delta {
+                    isize::MIN => p.top(),
+                    isize::MAX => p.bottom(),
+                    d => p.move_by(d),
+                }
+            }
+            Pane::Nav => self.nav_sel = clamp_move(self.nav_sel, delta, Tab::ALL.len()),
+            Pane::Library => self.lib_sel = clamp_move(self.lib_sel, delta, self.library_len()),
+            Pane::Player => {}
+        }
+    }
+
+    fn activate(&mut self, open: bool) {
+        match self.focus {
+            Pane::Nav => self.switch_tab(Tab::ALL[self.nav_sel]),
+            Pane::Library => {
+                self.last_side = Pane::Library;
+                let info = self.library_info(self.lib_sel);
+                self.open_context(info, true);
+            }
+            Pane::Player => self.toggle_now_playing(),
+            Pane::Main => {
+                let Some(item) = self.top().selected().cloned() else { return };
+                match item {
+                    Item::Context { info, .. } => self.open_context(info, false),
+                    Item::Track { .. } if open => self.go_album(),
+                    Item::Track { track, role, .. } => self.play_track(track, role),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn selected_track(&self) -> Option<Track> {
+        if self.focus != Pane::Main {
+            return None;
+        }
+        match self.top().selected()? {
+            Item::Track { track, .. } => Some(track.clone()),
+            _ => None,
+        }
+    }
+
+    /// The selected track in Main, else the playing one.
+    fn target_track(&self) -> Option<Track> {
+        self.selected_track().or_else(|| self.current_track().cloned())
+    }
+
+    fn go_album(&mut self) {
+        let Some(t) = self.target_track() else { return };
+        match &t.album_id {
+            Some(id) => {
+                let info = ContextInfo {
+                    context: ContextRef::Album(id.clone()),
+                    title: t.album.clone(),
+                    subtitle: format!("Album · {}", t.artists),
+                    image_url: t.image_url.clone(),
+                };
+                self.open_context(info, false);
+            }
+            None => self.notify(format!("no album id for {}", t.title), true),
+        }
+    }
+
+    fn go_artist(&mut self) {
+        let Some(t) = self.target_track() else { return };
+        match t.artist_refs.first() {
+            Some(a) => {
+                let info = ContextInfo { context: ContextRef::Artist(a.id.clone()), title: a.name.clone(), subtitle: "Artist".into(), image_url: None };
+                self.open_context(info, false);
+            }
+            None => self.notify(format!("no artist id for {}", t.title), true),
+        }
+    }
+
+    fn refresh(&mut self) {
+        match self.top().kind.clone() {
+            PageKind::Tab(Tab::Queue) => self.refresh_queue_page(),
+            PageKind::Tab(Tab::Search) => self.run_search(true),
+            PageKind::NowPlaying => {
+                if let Some(id) = self.current_track().map(|t| t.id.clone()) {
+                    self.lyrics.remove(&id);
+                }
+            }
+            _ => {
+                if let Some(k) = self.top().data_key() {
+                    info!("refresh {}", k.label());
+                    self.ensure(k, true);
+                }
+            }
+        }
+    }
+
+    // --- playback ---
+
+    fn play_track(&mut self, track: Track, role: TrackRole) {
+        let Some(ctl) = &mut self.ctl else {
+            self.notify("player not ready".into(), true);
+            return;
+        };
+        match role {
+            TrackRole::Context(i) => {
+                let p = self.top();
+                let (info, tracks) = (p.play_ctx.clone(), p.tracks.clone());
+                if tracks.get(i).is_some_and(|t| t.id == track.id) {
+                    self.play(info, tracks, i);
+                } else {
+                    self.play(None, vec![track], 0);
+                }
+            }
+            TrackRole::Current => ctl.player().seek(0, "key"),
+            TrackRole::Queued(i) => ctl.play_queued(i, "key"),
+            TrackRole::Upcoming(i) => ctl.skip_to_context(i, "key"),
+        }
+        self.refresh_queue_page();
+    }
+
+    fn play(&mut self, info: Option<ContextInfo>, tracks: Vec<Track>, start: usize) {
+        let Some(ctl) = &mut self.ctl else {
+            self.notify("player not ready".into(), true);
+            return;
+        };
+        if tracks.is_empty() {
+            self.notify("nothing to play".into(), true);
+            return;
+        }
+        ctl.play_context(info.clone(), tracks, start, "key");
+        if info.is_some() {
+            // Played contexts lead Home's list right away.
+            let recent = self.sp.cached_recent();
+            self.data.insert(DataKey::Recent, Data::Recent(recent));
+            self.rebuild_pages(&DataKey::Recent);
+        }
+        self.refresh_queue_page();
+    }
+
+    /// P: a track plays like Enter; a playlist/album/artist plays from its first track.
+    fn play_selected(&mut self) {
+        let info = match self.focus {
+            Pane::Library => self.library_info(self.lib_sel),
+            Pane::Main => match self.top().selected().cloned() {
+                Some(Item::Context { info, .. }) => info,
+                Some(Item::Track { track, role, .. }) => return self.play_track(track, role),
+                _ => match &self.top().kind {
+                    // On a page header-only selection: play the page itself.
+                    PageKind::Context(info) => info.clone(),
+                    _ => return,
+                },
+            },
+            _ => return,
+        };
+        self.play_context_info(info);
+    }
+
+    fn play_context_info(&mut self, info: ContextInfo) {
+        if let Some(tracks) = self.loaded_tracks(&info.context) {
+            return self.play(Some(info), tracks, 0);
+        }
+        self.notify(format!("loading {}…", info.title), false);
+        let (sp, tx) = (self.sp.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let msg = match sp.context_tracks(&info.context).await {
+                Ok(tracks) => Msg::Play { info: Some(info), tracks, start: 0 },
+                Err(e) => Msg::PlayFailed(format!("{}: {e:#}", info.title)),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn loaded_tracks(&self, ctx: &ContextRef) -> Option<Vec<Track>> {
+        let key = match ctx {
+            ContextRef::Playlist(id) => DataKey::Playlist(id.clone()),
+            ContextRef::Album(id) => DataKey::Album(id.clone()),
+            ContextRef::Artist(id) => DataKey::Artist(id.clone()),
+            ContextRef::Liked => DataKey::Liked,
+            ContextRef::Search(q) => DataKey::Search(q.clone()),
+        };
+        match self.data.get(&key)? {
+            Data::Tracks(t) => Some(t.clone()),
+            Data::Album(p) => Some(p.tracks.clone()),
+            Data::Artist(p) => Some(p.top_tracks.clone()),
+            Data::Search(r) => Some(r.tracks.clone()),
+            _ => None,
+        }
+    }
+
+    fn play_pause(&mut self) {
+        let Some(ctl) = &mut self.ctl else { return };
+        match self.status.state {
+            PlayState::Playing => ctl.player().pause("key"),
+            PlayState::Paused => ctl.player().resume("key"),
+            PlayState::Loading => {}
+            PlayState::Stopped => {
+                if !ctl.replay_current("key") {
+                    self.notify("nothing to play: pick a track or press P on a playlist".into(), false);
+                }
+            }
+        }
+    }
+
+    fn seek(&mut self, delta: i64) {
+        let Some(ctl) = &self.ctl else { return };
+        if self.status.track_id.is_none() {
+            return;
+        }
+        let pos = (self.position_ms() as i64 + delta).max(0) as u64;
+        let pos = if self.status.duration_ms > 0 { pos.min(self.status.duration_ms.saturating_sub(500)) } else { pos };
+        ctl.player().seek(pos, "key");
+        self.status.position_ms = pos;
+        self.status_at = Instant::now();
+    }
+
+    fn volume(&mut self, delta: i16) {
+        let Some(ctl) = &self.ctl else { return };
+        let v = (ctl.player().volume() as i16 + delta).clamp(0, 100) as u8;
+        ctl.player().set_volume(v);
+        self.notify(format!("volume {v}%"), false);
+    }
+
+    fn add_selected_to_queue(&mut self) {
+        let Some(t) = self.selected_track() else {
+            self.notify("select a track to queue".into(), false);
+            return;
+        };
+        let Some(ctl) = &mut self.ctl else { return };
+        ctl.add_to_queue(t.clone());
+        self.notify(format!("queued {}", t.title), false);
+        self.refresh_queue_page();
+    }
+
+    fn remove_selected_from_queue(&mut self) {
+        let Some(Item::Track { role: TrackRole::Queued(i), .. }) = self.top().selected().cloned() else {
+            self.notify("only hand-queued tracks can be removed (Queue page)".into(), false);
+            return;
+        };
+        if let Some(ctl) = &mut self.ctl {
+            ctl.remove_queued(i);
+        }
+        self.refresh_queue_page();
+    }
+
+    fn toggle_like(&mut self, track: Track) {
+        let liked = !self.liked.contains(&track.id);
+        if liked {
+            self.liked.insert(track.id.clone());
+        } else {
+            self.liked.remove(&track.id);
+        }
+        self.notify(format!("{} {}", if liked { "liked" } else { "unliked" }, track.title), false);
+        let (sp, tx) = (self.sp.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let result = sp.set_liked(&track, liked).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::LikeDone { track, liked, result });
+        });
+    }
+}
+
+fn clamp_move(sel: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    match delta {
+        isize::MIN => 0,
+        isize::MAX => len - 1,
+        d => (sel as isize + d).clamp(0, len as isize - 1) as usize,
+    }
+}
+
+fn search_ctx(q: &str) -> ContextInfo {
+    ContextInfo { context: ContextRef::Search(q.to_string()), title: format!("Search \"{q}\""), subtitle: "Search".into(), image_url: None }
+}
+
+/// The last snapshot of `key`, no network (blocking file read: run off the UI thread).
+fn cached(sp: &Spotify, key: &DataKey) -> Option<Data> {
+    Some(match key {
+        DataKey::Recent => {
+            let r = sp.cached_recent();
+            if r.is_empty() {
+                return None;
+            }
+            Data::Recent(r)
+        }
+        DataKey::Liked => Data::Tracks(sp.cached_liked()?),
+        DataKey::Playlists => Data::Playlists(sp.cached_playlists()?),
+        DataKey::Albums => Data::Albums(sp.cached_saved_albums()?),
+        DataKey::Artists => Data::Artists(sp.cached_followed_artists()?),
+        DataKey::MadeForYou => Data::Playlists(sp.cached_made_for_you()?),
+        DataKey::Playlist(id) => Data::Tracks(sp.cached_playlist(id)?),
+        DataKey::Album(id) => Data::Album(sp.cached_album(id)?),
+        DataKey::Artist(id) => Data::Artist(sp.cached_artist(id)?),
+        DataKey::Search(_) => return None,
+    })
+}
+
+async fn fetch(sp: &Spotify, key: &DataKey) -> anyhow::Result<Data> {
+    Ok(match key {
+        DataKey::Recent => Data::Recent(sp.recent().await?),
+        DataKey::Liked => Data::Tracks(sp.liked().await?),
+        DataKey::Playlists => Data::Playlists(sp.playlists().await?),
+        DataKey::Albums => Data::Albums(sp.saved_albums().await?),
+        DataKey::Artists => Data::Artists(sp.followed_artists().await?),
+        DataKey::MadeForYou => Data::Playlists(sp.made_for_you().await?),
+        DataKey::Playlist(id) => Data::Tracks(sp.playlist(id).await?),
+        DataKey::Album(id) => Data::Album(sp.album(id).await?),
+        DataKey::Artist(id) => Data::Artist(sp.artist(id).await?),
+        DataKey::Search(q) => Data::Search(sp.search(q).await?),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_moves() {
+        assert_eq!(clamp_move(0, -1, 8), 0);
+        assert_eq!(clamp_move(3, 10, 8), 7);
+        assert_eq!(clamp_move(3, isize::MIN, 8), 0);
+        assert_eq!(clamp_move(3, isize::MAX, 8), 7);
+        assert_eq!(clamp_move(0, 1, 0), 0);
+    }
+}

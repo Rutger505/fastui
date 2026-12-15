@@ -16,29 +16,35 @@ const IMAGE_BASE: &str = "https://i.scdn.co/image/";
 /// Disk budget for covers; oldest files (by mtime) go first at startup.
 pub const COVERS_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoverSize {
     /// Rows/lists: 64 px albums, 160 px artists, 300 px uploaded playlist covers.
     Small,
+    /// Rows on high-density terminals: 300 px albums/playlists, 320 px artists.
+    Medium,
     /// Now playing: 640 px.
     Large,
 }
 
-/// Size variants per image family: (prefixes of every known size, large, small). Checked against
+/// Size variants per image family: (prefixes of every known size, large, medium, small). Checked against
 /// i.scdn.co: album 640/300/64, uploaded playlist covers 640/300 (the core hands out the 300
 /// one for those), artist 640/320/160.
-const FAMILIES: [(&[&str], &str, &str); 3] = [
-    (&["ab67616d0000b273", "ab67616d00001e02", "ab67616d00004851"], "ab67616d0000b273", "ab67616d00004851"),
-    (&["ab67706c0000bebb", "ab67706c0000da84"], "ab67706c0000bebb", "ab67706c0000da84"),
-    (&["ab6761610000e5eb", "ab67616100005174", "ab6761610000f178"], "ab6761610000e5eb", "ab6761610000f178"),
+const FAMILIES: [(&[&str], &str, &str, &str); 3] = [
+    (&["ab67616d0000b273", "ab67616d00001e02", "ab67616d00004851"], "ab67616d0000b273", "ab67616d00001e02", "ab67616d00004851"),
+    (&["ab67706c0000bebb", "ab67706c0000da84"], "ab67706c0000bebb", "ab67706c0000da84", "ab67706c0000da84"),
+    (&["ab6761610000e5eb", "ab67616100005174", "ab6761610000f178"], "ab6761610000e5eb", "ab67616100005174", "ab6761610000f178"),
 ];
 
 /// The same picture in the wanted size; unknown families (mosaics, made-for-you art) unchanged.
 pub fn sized_url(url: &str, size: CoverSize) -> String {
     let Some(id) = url.strip_prefix(IMAGE_BASE) else { return url.to_string() };
-    for (known, large, small) in FAMILIES {
+    for (known, large, medium, small) in FAMILIES {
         if let Some(hash) = known.iter().find_map(|p| id.strip_prefix(p)) {
-            let want = if size == CoverSize::Large { large } else { small };
+            let want = match size {
+                CoverSize::Large => large,
+                CoverSize::Medium => medium,
+                CoverSize::Small => small,
+            };
             return format!("{IMAGE_BASE}{want}{hash}");
         }
     }
@@ -183,6 +189,10 @@ mod tests {
         assert_eq!(
             sized_url(&format!("{IMAGE_BASE}ab67706c0000da84{hash}"), CoverSize::Large),
             format!("{IMAGE_BASE}ab67706c0000bebb{hash}")
+        );
+        assert_eq!(
+            sized_url(&format!("{IMAGE_BASE}ab67616d00004851{hash}"), CoverSize::Medium),
+            format!("{IMAGE_BASE}ab67616d00001e02{hash}")
         );
         let other = format!("{IMAGE_BASE}ab67706f00000002{hash}");
         assert_eq!(sized_url(&other, CoverSize::Small), other);

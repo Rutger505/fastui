@@ -169,7 +169,9 @@ impl Spotify {
         let list: Vec<PlayedContext> = remote
             .into_iter()
             .filter_map(|c| {
-                let info = headers.get(&format!("{}_{}", c.kind, c.id)).cloned();
+                // Liked Songs needs no header; artists and other collections aren't returned
+                // by the core yet.
+                let info = if c.kind == "liked" { Some(ContextInfo::liked()) } else { headers.get(&format!("{}_{}", c.kind, c.id)).cloned() };
                 if info.is_none() {
                     debug!("recent: no header for {} {}, left out", c.kind, c.id);
                 }

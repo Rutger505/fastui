@@ -1,4 +1,4 @@
-//! fastui library: everything the binary (headless commands, later the TUI) uses.
+//! fastui library: everything the binary (headless commands and the TUI) uses.
 
 pub mod config;
 pub mod controller;
@@ -11,3 +11,4 @@ pub mod player;
 pub mod queue;
 pub mod spotify;
 pub mod store;
+pub mod tui;

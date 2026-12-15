@@ -102,6 +102,42 @@ impl Controller {
         }
     }
 
+    /// Start the current queue track again from 0 (play pressed after the queue stopped).
+    pub fn replay_current(&mut self, source: &'static str) -> bool {
+        if self.queue.current().is_none() {
+            return false;
+        }
+        self.start_current(source);
+        true
+    }
+
+    /// Jump to an upcoming context track (index into `Queue::upcoming_context`).
+    pub fn skip_to_context(&mut self, offset: usize, source: &'static str) {
+        if self.queue.skip_to_context(offset).is_some() {
+            info!("skip to upcoming track {offset} ({source})");
+            self.start_current(source);
+        }
+    }
+
+    /// Play hand-queued track `index` now; the ones before it are dropped (like Spotify).
+    pub fn play_queued(&mut self, index: usize, source: &'static str) {
+        if index >= self.queue.user_queue().count() {
+            return;
+        }
+        for _ in 0..index {
+            self.queue.remove_queued(0);
+        }
+        info!("play queued track {index} ({source})");
+        self.next(source);
+    }
+
+    pub fn remove_queued(&mut self, index: usize) {
+        if let Some(t) = self.queue.remove_queued(index) {
+            info!("removed {} from the queue", t.id);
+            self.after_change();
+        }
+    }
+
     pub fn add_to_queue(&mut self, track: Track) {
         info!("add to queue {}", track.id);
         self.queue.add_to_queue(track);

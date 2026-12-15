@@ -1,0 +1,561 @@
+//! Pages (tabs, opened playlists/albums/artists, now playing) as flat item lists with
+//! selection, scroll and filter, built from loaded data.
+
+use std::collections::HashMap;
+
+use crate::models::{Album, AlbumPage, Artist, ArtistPage, ContextInfo, ContextRef, PlayedContext, Playlist, SearchResults, Track};
+use crate::queue::{Origin, Queue};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Tab {
+    Home,
+    Search,
+    Liked,
+    Playlists,
+    Albums,
+    Artists,
+    MadeForYou,
+    Queue,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 8] =
+        [Tab::Home, Tab::Search, Tab::Liked, Tab::Playlists, Tab::Albums, Tab::Artists, Tab::MadeForYou, Tab::Queue];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Home => "Home",
+            Tab::Search => "Search",
+            Tab::Liked => "Liked Songs",
+            Tab::Playlists => "Playlists",
+            Tab::Albums => "Albums",
+            Tab::Artists => "Artists",
+            Tab::MadeForYou => "Made For You",
+            Tab::Queue => "Queue",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+
+    /// The data a tab shows (Search depends on the query, Queue on the controller).
+    pub fn data_key(self) -> Option<DataKey> {
+        match self {
+            Tab::Home => Some(DataKey::Recent),
+            Tab::Liked => Some(DataKey::Liked),
+            Tab::Playlists => Some(DataKey::Playlists),
+            Tab::Albums => Some(DataKey::Albums),
+            Tab::Artists => Some(DataKey::Artists),
+            Tab::MadeForYou => Some(DataKey::MadeForYou),
+            Tab::Search | Tab::Queue => None,
+        }
+    }
+}
+
+/// What can be loaded (cache snapshot first, then the network).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DataKey {
+    Recent,
+    Liked,
+    Playlists,
+    Albums,
+    Artists,
+    MadeForYou,
+    Playlist(String),
+    Album(String),
+    Artist(String),
+    Search(String),
+}
+
+impl DataKey {
+    pub fn label(&self) -> String {
+        match self {
+            DataKey::Recent => "recently played".into(),
+            DataKey::Liked => "liked songs".into(),
+            DataKey::Playlists => "playlists".into(),
+            DataKey::Albums => "albums".into(),
+            DataKey::Artists => "artists".into(),
+            DataKey::MadeForYou => "made for you".into(),
+            DataKey::Playlist(id) => format!("playlist {id}"),
+            DataKey::Album(id) => format!("album {id}"),
+            DataKey::Artist(id) => format!("artist {id}"),
+            DataKey::Search(q) => format!("search {q:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Data {
+    Recent(Vec<PlayedContext>),
+    Tracks(Vec<Track>),
+    Playlists(Vec<Playlist>),
+    Albums(Vec<Album>),
+    Artists(Vec<Artist>),
+    Album(AlbumPage),
+    Artist(ArtistPage),
+    Search(SearchResults),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageKind {
+    Tab(Tab),
+    /// An opened playlist/album/artist (Liked Songs opens its tab).
+    Context(ContextInfo),
+    NowPlaying,
+}
+
+/// What Enter on a track does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackRole {
+    /// Index into the page's playable `tracks`.
+    Context(usize),
+    Current,
+    /// Hand-queued, index into the user queue.
+    Queued(usize),
+    /// Index into `Queue::upcoming_context`.
+    Upcoming(usize),
+}
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    Header(String),
+    Info(String),
+    Track { track: Track, role: TrackRole, note: Option<&'static str> },
+    Context { info: ContextInfo, played_at: Option<i64> },
+}
+
+impl Item {
+    pub fn selectable(&self) -> bool {
+        matches!(self, Item::Track { .. } | Item::Context { .. })
+    }
+
+    /// Lines on screen.
+    pub fn height(&self) -> u16 {
+        match self {
+            Item::Header(_) | Item::Info(_) => 1,
+            _ => 2,
+        }
+    }
+
+    /// Stable identity for keeping the selection across refreshes.
+    pub fn key(&self) -> Option<String> {
+        match self {
+            Item::Track { track, role, .. } => Some(match role {
+                TrackRole::Context(i) => format!("t:{}:{i}", track.id),
+                _ => format!("t:{}", track.id),
+            }),
+            Item::Context { info, .. } => Some(format!("c:{}", info.context.key())),
+            _ => None,
+        }
+    }
+
+    fn matches(&self, needle: &str) -> bool {
+        let has = |s: &str| s.to_lowercase().contains(needle);
+        match self {
+            Item::Track { track, .. } => has(&track.title) || has(&track.artists) || has(&track.album),
+            Item::Context { info, .. } => has(&info.title) || has(&info.subtitle),
+            _ => false,
+        }
+    }
+}
+
+pub struct Page {
+    pub kind: PageKind,
+    pub items: Vec<Item>,
+    /// Visible item indices (filter applied).
+    pub view: Vec<usize>,
+    /// Index into `view`.
+    pub sel: usize,
+    /// First visible index into `view`.
+    pub offset: usize,
+    pub filter: Option<String>,
+    /// Playing a track of this page plays this context from that track.
+    pub play_ctx: Option<ContextInfo>,
+    pub tracks: Vec<Track>,
+    /// Header line under the title (album artists/year, artist listeners, ...).
+    pub subtitle: String,
+    /// Height of the list area in the last frame (half page moves, scrolling).
+    pub height: u16,
+    /// The data has been delivered at least once (vs. still loading).
+    pub has_data: bool,
+}
+
+impl Page {
+    pub fn new(kind: PageKind) -> Self {
+        Self {
+            kind,
+            items: Vec::new(),
+            view: Vec::new(),
+            sel: 0,
+            offset: 0,
+            filter: None,
+            play_ctx: None,
+            tracks: Vec::new(),
+            subtitle: String::new(),
+            height: 20,
+            has_data: false,
+        }
+    }
+
+    pub fn data_key(&self) -> Option<DataKey> {
+        match &self.kind {
+            PageKind::Tab(t) => t.data_key(),
+            PageKind::Context(info) => match &info.context {
+                ContextRef::Playlist(id) => Some(DataKey::Playlist(id.clone())),
+                ContextRef::Album(id) => Some(DataKey::Album(id.clone())),
+                ContextRef::Artist(id) => Some(DataKey::Artist(id.clone())),
+                ContextRef::Liked => Some(DataKey::Liked),
+                ContextRef::Search(q) => Some(DataKey::Search(q.clone())),
+            },
+            PageKind::NowPlaying => None,
+        }
+    }
+
+    /// Key for remembering the selection when leaving the page.
+    pub fn memory_key(&self) -> String {
+        match &self.kind {
+            PageKind::Tab(t) => format!("tab:{}", t.title()),
+            PageKind::Context(i) => i.context.key(),
+            PageKind::NowPlaying => "now_playing".into(),
+        }
+    }
+
+    pub fn title(&self) -> String {
+        match &self.kind {
+            PageKind::Tab(t) => t.title().to_string(),
+            PageKind::Context(i) => i.title.clone(),
+            PageKind::NowPlaying => "Now Playing".into(),
+        }
+    }
+
+    pub fn selected(&self) -> Option<&Item> {
+        self.view.get(self.sel).map(|&i| &self.items[i])
+    }
+
+    pub fn selected_key(&self) -> Option<String> {
+        self.selected().and_then(Item::key)
+    }
+
+    /// Replace the items, keeping the selection on the same item when it's still there.
+    pub fn set_items(&mut self, items: Vec<Item>, tracks: Vec<Track>, play_ctx: Option<ContextInfo>, keep: Option<String>) {
+        let keep = keep.or_else(|| self.selected_key());
+        let old_sel = self.sel;
+        self.items = items;
+        self.tracks = tracks;
+        self.play_ctx = play_ctx;
+        self.has_data = true;
+        self.refilter();
+        let found = keep.and_then(|k| self.view.iter().position(|&i| self.items[i].key().as_deref() == Some(k.as_str())));
+        self.sel = found.unwrap_or(old_sel);
+        self.fix_sel(true);
+    }
+
+    pub fn refilter(&mut self) {
+        let needle = self.filter.as_deref().map(str::to_lowercase).filter(|f| !f.is_empty());
+        self.view = match needle {
+            Some(n) => (0..self.items.len()).filter(|&i| self.items[i].matches(&n)).collect(),
+            None => (0..self.items.len()).collect(),
+        };
+        self.fix_sel(true);
+    }
+
+    /// Clamp, and step off non-selectable rows (in `forward` direction first).
+    fn fix_sel(&mut self, forward: bool) {
+        if self.view.is_empty() {
+            self.sel = 0;
+            self.offset = 0;
+            return;
+        }
+        self.sel = self.sel.min(self.view.len() - 1);
+        if self.items[self.view[self.sel]].selectable() {
+            return;
+        }
+        let fwd = (self.sel..self.view.len()).find(|&s| self.items[self.view[s]].selectable());
+        let back = (0..self.sel).rev().find(|&s| self.items[self.view[s]].selectable());
+        if let Some(s) = if forward { fwd.or(back) } else { back.or(fwd) } {
+            self.sel = s;
+        }
+    }
+
+    /// Move by `delta` selectable rows (negative = up), clamped.
+    pub fn move_by(&mut self, delta: isize) {
+        if self.view.is_empty() {
+            return;
+        }
+        let mut s = self.sel;
+        let mut left = delta.unsigned_abs();
+        while left > 0 {
+            let next = if delta > 0 {
+                (s + 1..self.view.len()).find(|&x| self.items[self.view[x]].selectable())
+            } else {
+                (0..s).rev().find(|&x| self.items[self.view[x]].selectable())
+            };
+            match next {
+                Some(n) => s = n,
+                None => break,
+            }
+            left -= 1;
+        }
+        self.sel = s;
+    }
+
+    pub fn top(&mut self) {
+        self.sel = 0;
+        self.offset = 0;
+        self.fix_sel(true);
+    }
+
+    pub fn bottom(&mut self) {
+        self.sel = self.view.len().saturating_sub(1);
+        self.fix_sel(false);
+    }
+
+    /// Rows (2-line items) per screen, for page moves.
+    pub fn rows_per_page(&self) -> isize {
+        (self.height / 2).max(1) as isize
+    }
+
+    /// Scroll so the selection is visible in `height` lines; returns the first visible view index.
+    pub fn scroll_into_view(&mut self, height: u16) -> usize {
+        self.height = height;
+        if self.sel < self.offset {
+            self.offset = self.sel;
+            // Show the header right above the first row too.
+            while self.offset > 0 && !self.items[self.view[self.offset - 1]].selectable() {
+                self.offset -= 1;
+            }
+        }
+        let used = |from: usize, to: usize| -> u16 { (from..=to).map(|v| self.items[self.view[v]].height()).sum() };
+        while self.offset < self.sel && used(self.offset, self.sel) > height {
+            self.offset += 1;
+        }
+        self.offset = self.offset.min(self.view.len().saturating_sub(1));
+        self.offset
+    }
+}
+
+/// Build a page's items from its data.
+pub fn build(kind: &PageKind, data: &Data) -> (Vec<Item>, Vec<Track>, Option<ContextInfo>, String) {
+    let ctx_rows = |infos: Vec<ContextInfo>| infos.into_iter().map(|info| Item::Context { info, played_at: None }).collect::<Vec<_>>();
+    let track_rows = |tracks: &[Track]| {
+        tracks.iter().enumerate().map(|(i, t)| Item::Track { track: t.clone(), role: TrackRole::Context(i), note: None }).collect::<Vec<_>>()
+    };
+    let page_ctx = match kind {
+        PageKind::Context(info) => Some(info.clone()),
+        PageKind::Tab(Tab::Liked) => Some(ContextInfo::liked()),
+        _ => None,
+    };
+    match data {
+        Data::Recent(list) => {
+            let items = list.iter().map(|p| Item::Context { info: p.info.clone(), played_at: Some(p.played_at) }).collect();
+            (items, vec![], None, "Recently played".into())
+        }
+        Data::Tracks(tracks) => {
+            let sub = format!("{} songs · {}", tracks.len(), format_total(tracks));
+            (track_rows(tracks), tracks.clone(), page_ctx, sub)
+        }
+        Data::Playlists(list) => (ctx_rows(list.iter().map(Playlist::info).collect()), vec![], None, format!("{} playlists", list.len())),
+        Data::Albums(list) => (ctx_rows(list.iter().map(Album::info).collect()), vec![], None, format!("{} albums", list.len())),
+        Data::Artists(list) => (ctx_rows(list.iter().map(Artist::info).collect()), vec![], None, format!("{} artists", list.len())),
+        Data::Album(page) => {
+            let a = &page.album;
+            let kind = if a.album_type.is_empty() { "Album".to_string() } else { capitalize(&a.album_type) };
+            let mut sub = format!("{kind} · {}", a.artists);
+            if let Some(y) = a.year {
+                sub.push_str(&format!(" · {y}"));
+            }
+            sub.push_str(&format!(" · {} songs · {}", page.tracks.len(), format_total(&page.tracks)));
+            let ctx = page_ctx.map(|c| ContextInfo { image_url: c.image_url.or(a.image_url.clone()), ..c });
+            (track_rows(&page.tracks), page.tracks.clone(), ctx.or(Some(a.info())), sub)
+        }
+        Data::Artist(p) => {
+            let mut items = Vec::new();
+            if let Some(n) = p.monthly_listeners {
+                items.push(Item::Info(format!("{} monthly listeners", group_thousands(n))));
+            }
+            if !p.top_tracks.is_empty() {
+                items.push(Item::Header("Popular".into()));
+                items.extend(track_rows(&p.top_tracks));
+            }
+            if !p.albums.is_empty() {
+                items.push(Item::Header("Releases".into()));
+                items.extend(p.albums.iter().map(|a| {
+                    let mut info = a.info();
+                    let kind = if a.album_type.is_empty() { "Album".to_string() } else { capitalize(&a.album_type) };
+                    info.subtitle = match a.year {
+                        Some(y) => format!("{kind} · {y}"),
+                        None => kind,
+                    };
+                    Item::Context { info, played_at: None }
+                }));
+            }
+            if !p.related.is_empty() {
+                items.push(Item::Header("Fans also like".into()));
+                items.extend(ctx_rows(p.related.iter().map(Artist::info).collect()));
+            }
+            // Opened from a track row: no image yet; the page has it (Home shows it later).
+            let ctx = page_ctx.map(|c| ContextInfo { image_url: c.image_url.or(p.artist.image_url.clone()), ..c }).or(Some(p.artist.info()));
+            (items, p.top_tracks.clone(), ctx, "Artist".into())
+        }
+        Data::Search(r) => {
+            let mut items = Vec::new();
+            if !r.tracks.is_empty() {
+                items.push(Item::Header("Songs".into()));
+                items.extend(track_rows(&r.tracks));
+            }
+            if !r.artists.is_empty() {
+                items.push(Item::Header("Artists".into()));
+                items.extend(ctx_rows(r.artists.iter().map(Artist::info).collect()));
+            }
+            if !r.albums.is_empty() {
+                items.push(Item::Header("Albums".into()));
+                items.extend(ctx_rows(r.albums.iter().map(Album::info).collect()));
+            }
+            if !r.playlists.is_empty() {
+                items.push(Item::Header("Playlists".into()));
+                items.extend(ctx_rows(r.playlists.iter().map(Playlist::info).collect()));
+            }
+            (items, r.tracks.clone(), None, String::new())
+        }
+    }
+}
+
+/// The Queue tab: now playing, hand-queued, then the context (capped).
+pub fn queue_items(q: &Queue) -> (Vec<Item>, String) {
+    const MAX_UPCOMING: usize = 300;
+    let mut items = Vec::new();
+    if let Some(t) = q.current() {
+        items.push(Item::Header("Now playing".into()));
+        let note = match q.current_origin() {
+            Some(Origin::Queued) => Some("queued"),
+            Some(Origin::Autoplay) => Some("autoplay"),
+            _ => None,
+        };
+        items.push(Item::Track { track: t.clone(), role: TrackRole::Current, note });
+    }
+    let user: Vec<&Track> = q.user_queue().collect();
+    if !user.is_empty() {
+        items.push(Item::Header("Next in queue".into()));
+        items.extend(user.iter().enumerate().map(|(i, t)| Item::Track { track: (*t).clone(), role: TrackRole::Queued(i), note: None }));
+    }
+    let up = q.upcoming_context();
+    if !up.is_empty() {
+        let from = q.context().map(|c| format!("Next from {}", c.title)).unwrap_or_else(|| "Next up".into());
+        items.push(Item::Header(from));
+        items.extend(up.iter().take(MAX_UPCOMING).enumerate().map(|(i, (t, o))| Item::Track {
+            track: (*t).clone(),
+            role: TrackRole::Upcoming(i),
+            note: (*o == Origin::Autoplay).then_some("autoplay"),
+        }));
+        if up.len() > MAX_UPCOMING {
+            items.push(Item::Info(format!("… and {} more", up.len() - MAX_UPCOMING)));
+        }
+    }
+    let sub = format!("{} queued · {} up next", user.len(), up.len());
+    (items, sub)
+}
+
+pub fn format_ms(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+fn format_total(tracks: &[Track]) -> String {
+    let ms: u64 = tracks.iter().map(|t| t.duration_ms).sum();
+    let m = ms / 60_000;
+    if m >= 60 { format!("{} h {} min", m / 60, m % 60) } else { format!("{m} min") }
+}
+
+fn group_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// "5m", "3h", "2d" since a unix ms time.
+pub fn format_age(ms: i64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let s = (now - ms).max(0) / 1000;
+    match s {
+        s if s < 60 => "now".into(),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// Selection remembered per page while browsing.
+pub type SelectionMemory = HashMap<String, String>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(id: &str) -> Track {
+        Track {
+            id: id.into(),
+            title: format!("Title {id}"),
+            artists: "Artist".into(),
+            album: "Album".into(),
+            album_id: None,
+            image_url: None,
+            duration_ms: 61_000,
+            artist_refs: vec![],
+        }
+    }
+
+    #[test]
+    fn selection_skips_headers_and_survives_refresh() {
+        let r = SearchResults { tracks: vec![track("a"), track("b")], ..Default::default() };
+        let mut p = Page::new(PageKind::Tab(Tab::Search));
+        let (items, tracks, ctx, _) = build(&p.kind, &Data::Search(r.clone()));
+        p.set_items(items, tracks, ctx, None);
+        assert_eq!(p.sel, 1, "header skipped");
+        p.move_by(1);
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:1"));
+        p.move_by(5);
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:1"));
+        p.move_by(-5);
+        assert_eq!(p.sel, 1);
+        p.move_by(1);
+        let (items, tracks, ctx, _) = build(&p.kind, &Data::Search(r));
+        p.set_items(items, tracks, ctx, None);
+        assert_eq!(p.selected_key().as_deref(), Some("t:b:1"));
+    }
+
+    #[test]
+    fn filter_and_scroll() {
+        let tracks: Vec<Track> = (0..50).map(|i| track(&format!("x{i}"))).collect();
+        let mut p = Page::new(PageKind::Tab(Tab::Liked));
+        let (items, t, ctx, sub) = build(&p.kind, &Data::Tracks(tracks));
+        assert!(sub.starts_with("50 songs"));
+        assert!(ctx.is_some_and(|c| c.context == ContextRef::Liked));
+        p.set_items(items, t, None, None);
+        p.bottom();
+        assert_eq!(p.sel, 49);
+        assert_eq!(p.scroll_into_view(10), 45);
+        p.filter = Some("x4".into());
+        p.refilter();
+        assert_eq!(p.view.len(), 11);
+        assert!(p.sel < 11);
+    }
+
+    #[test]
+    fn formats() {
+        assert_eq!(format_ms(61_000), "1:01");
+        assert_eq!(format_ms(3_725_000), "1:02:05");
+        assert_eq!(group_thousands(1_234_567), "1,234,567");
+    }
+}

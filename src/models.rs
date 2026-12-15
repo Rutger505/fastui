@@ -264,8 +264,19 @@ impl Album {
     }
 }
 
+impl Artist {
+    pub fn info(&self) -> ContextInfo {
+        ContextInfo {
+            context: ContextRef::Artist(self.id.clone()),
+            title: self.name.clone(),
+            subtitle: "Artist".into(),
+            image_url: self.image_url.clone(),
+        }
+    }
+}
+
 impl ContextInfo {
     pub fn liked() -> Self {
-        Self { context: ContextRef::Liked, title: "Liked Songs".into(), subtitle: "Your favourites".into(), image_url: None }
+        Self { context: ContextRef::Liked, title: "Liked Songs".into(), subtitle: "Collection · Your favourite songs".into(), image_url: None }
     }
 }
