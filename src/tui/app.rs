@@ -82,7 +82,7 @@ pub struct Picker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerEntry {
     Local,
-    Device { id: String, name: String, kind: String, active: bool, can_play: bool },
+    Device { id: String, name: String, active: bool, can_play: bool },
     Jam,
     LeaveJam,
 }
@@ -1378,7 +1378,7 @@ impl App {
                 self.jam_reading = false;
                 if let Some(p) = &mut self.picker {
                     p.jam_status = match &result {
-                        Ok(None) => Some("not in a Jam (join one on your phone)".into()),
+                        Ok(None) => None,
                         Ok(Some(_)) => None,
                         Err(e) => Some(format!("Jam: {e}")),
                     };
@@ -1475,7 +1475,6 @@ impl App {
         v.extend(self.remote.devices().iter().map(|d| PickerEntry::Device {
             id: d.id.clone(),
             name: d.name.clone(),
-            kind: d.kind.clone(),
             active: active == Some(d.id.as_str()),
             can_play: d.can_play,
         }));

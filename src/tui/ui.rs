@@ -606,9 +606,9 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
         let y = inner.y + i as u16;
         let (text, current, enabled) = match e {
             PickerEntry::Local => ("This fastui".to_string(), target == Target::Local, true),
-            PickerEntry::Device { id, name, kind, active, can_play } => {
+            PickerEntry::Device { id, name, active, can_play } => {
                 let state = if *active { if app.remote.state().is_some_and(|s| s.is_playing) { "playing" } else { "active" } } else if *can_play { "idle" } else { "can't play" };
-                (format!("{name} ({kind}) · {state}"), target == Target::Device(id.clone()), *active || *can_play)
+                (format!("{name} · {state}"), target == Target::Device(id.clone()), *active || *can_play)
             }
             PickerEntry::Jam => {
                 let j = app.remote.jam();
