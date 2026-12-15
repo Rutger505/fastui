@@ -20,7 +20,7 @@ use crate::controller::Controller;
 use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
-use crate::remote::{self, Commander, LocalPlay, Remote, RemoteMsg, Target};
+use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
 use crate::spotify::Spotify;
 
 /// Network refresh of a page at most this often (R forces it).
@@ -82,10 +82,20 @@ pub struct Picker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerEntry {
     Local,
-    Device { id: String, name: String, kind: String, active: bool },
+    Device { id: String, name: String, kind: String, active: bool, can_play: bool },
     Jam,
     LeaveJam,
     JoinJam,
+}
+
+impl PickerEntry {
+    /// The same row, whatever its state.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Device { id: a, .. }, Self::Device { id: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
 }
 
 pub enum LyricsState {
@@ -407,20 +417,31 @@ impl App {
             fastify_core::ConnectRequest::Load { context_uri: Some(uri), .. } => connect::context_ref(uri).map(|c| self.context_info(c)),
             _ => None,
         };
-        let position_ms = self.position_ms();
+        let is_load = matches!(req.command, fastify_core::ConnectRequest::Load { .. });
+        let position_ms = self.local_position_ms();
         let Some(receiver) = &mut self.connect else {
             warn!("connect request #{} dropped: receiver not running", req.id);
             return;
         };
         let view = connect::View { status: &self.status, position_ms, username: self.username.as_deref() };
-        receiver.handle(req, self.ctl.as_mut(), load_context, &view);
+        let result = receiver.handle(req, self.ctl.as_mut(), load_context, &view);
+        if is_load {
+            match self.remote.taken_over(result, self.local_play()) {
+                Some(Ok(n)) => {
+                    info!("{n}");
+                    self.notify(n, false);
+                }
+                Some(Err(e)) => self.transfer_failed(e),
+                None => {}
+            }
+        }
         self.refresh_queue_page();
         self.dirty = true;
     }
 
     /// Publish the player state to Spotify Connect when it changed (after every event).
     pub fn sync_connect(&mut self) {
-        let position_ms = self.position_ms();
+        let position_ms = self.local_position_ms();
         if let Some(receiver) = &mut self.connect {
             let view = connect::View { status: &self.status, position_ms, username: self.username.as_deref() };
             receiver.sync(self.ctl.as_ref(), &view);
@@ -471,6 +492,11 @@ impl App {
         if self.remote.is_remote() {
             return self.remote.position(remote::now_ms());
         }
+        self.local_position_ms()
+    }
+
+    /// Local player's position, whatever the keys control (what Connect publishes).
+    fn local_position_ms(&self) -> u64 {
         let p = self.status.position_ms;
         let p = if self.status.state == PlayState::Playing { p + self.status_at.elapsed().as_millis() as u64 } else { p };
         if self.status.duration_ms > 0 { p.min(self.status.duration_ms) } else { p }
@@ -557,6 +583,9 @@ impl App {
         if let Some(s) = self.search_due {
             take(s);
         }
+        if let Some(t) = self.remote.switch_deadline() {
+            take(t);
+        }
         d
     }
 
@@ -568,6 +597,9 @@ impl App {
         if self.search_due.is_some_and(|t| t <= now) {
             self.search_due = None;
             self.run_search(false);
+        }
+        if let Some(e) = self.remote.check_switch(now, self.local_play()) {
+            self.transfer_failed(e);
         }
         self.dirty = true;
     }
@@ -1126,6 +1158,12 @@ impl App {
 
     /// Every playback action goes through here: local playback, or the remote target.
     pub fn control(&mut self, c: Control) {
+        if let Some(to) = self.remote.switching() {
+            let n = format!("switching to {to}, one moment");
+            debug!("playback key refused: {n}");
+            self.notify(n, false);
+            return;
+        }
         if self.remote.is_remote() {
             self.control_remote(c);
         } else {
@@ -1231,6 +1269,11 @@ impl App {
 
     /// `C`: keys back to local playback.
     fn control_local_target(&mut self) {
+        if let Some(to) = self.remote.switching() {
+            let n = format!("switching to {to}, one moment");
+            self.notify(n, false);
+            return;
+        }
         match self.remote.label() {
             Some(was) => {
                 self.remote.choose_local();
@@ -1270,20 +1313,57 @@ impl App {
     }
 
     fn local_play(&self) -> LocalPlay {
-        LocalPlay { playing: self.status.state == PlayState::Playing, has_track: self.ctl.as_ref().is_some_and(|c| c.queue.current().is_some()) }
+        LocalPlay {
+            playing: self.status.state == PlayState::Playing,
+            has_track: self.ctl.as_ref().is_some_and(|c| c.queue.current().is_some()),
+            listed: self.connect.is_some() && self.ctl.is_some(),
+        }
     }
 
     fn on_remote(&mut self, m: RemoteMsg) {
         self.dirty = true;
+        let picked = self.picker.as_ref().and_then(|p| self.picker_entries().into_iter().nth(p.sel));
+        self.apply_remote(m);
+        if let Some(e) = picked {
+            self.keep_picked(&e);
+        }
+    }
+
+    /// The picker's rows changed under the selection: stay on the same entry, so Enter never
+    /// moves playback to a device that slid into its row.
+    fn keep_picked(&mut self, e: &PickerEntry) {
+        if self.picker.is_none() {
+            return;
+        }
+        let sel = match self.picker_entries().iter().position(|n| n.same(e)) {
+            Some(i) => i,
+            None => {
+                if let PickerEntry::Device { name, .. } = e {
+                    debug!("picker: selected device {name} is gone");
+                    self.notify(format!("{name} is gone"), false);
+                }
+                self.target_row()
+            }
+        };
+        if let Some(p) = &mut self.picker {
+            p.sel = sel;
+        }
+    }
+
+    fn apply_remote(&mut self, m: RemoteMsg) {
         match m {
             RemoteMsg::State(s) => {
                 let before = self.remote.target();
+                let switching = self.remote.switching().is_some();
                 if let Some(n) = self.remote.on_state(*s, self.local_play()) {
                     info!("{n}");
                     self.notify(n, false);
                 }
                 if self.remote.target() != before {
                     debug!("control target {before:?} -> {:?}", self.remote.target());
+                }
+                if switching && self.remote.switching().is_none() && self.remote.is_remote() {
+                    self.pause_transferred();
                 }
                 let ids = self.remote.missing_meta();
                 if !ids.is_empty() {
@@ -1307,6 +1387,12 @@ impl App {
                     self.notify(format!("{label} on {to}: {e}"), true);
                 }
                 self.remote.command_done(result, &label);
+                self.refresh_queue_page();
+            }
+            RemoteMsg::Transferred { id, result } => {
+                if let Some(e) = self.remote.transfer_answered(id, result, self.local_play()) {
+                    self.transfer_failed(e);
+                }
                 self.refresh_queue_page();
             }
             RemoteMsg::Jam { cause, result } => {
@@ -1370,6 +1456,22 @@ impl App {
         }
     }
 
+    fn transfer_failed(&mut self, e: String) {
+        warn!("{e}");
+        self.notify(e, true);
+        self.refresh_queue_page();
+    }
+
+    /// Playback moved to another device. The core's `Deactivated` normally pauses local
+    /// playback, but it comes over another channel and not while our activation is unconfirmed.
+    fn pause_transferred(&mut self) {
+        if let Some(ctl) = &self.ctl
+            && matches!(self.status.state, PlayState::Playing | PlayState::Loading)
+        {
+            ctl.player().pause("transferred away");
+        }
+    }
+
     // --- device picker, Jam ---
 
     pub fn picker_entries(&self) -> Vec<PickerEntry> {
@@ -1380,6 +1482,7 @@ impl App {
             name: d.name.clone(),
             kind: d.kind.clone(),
             active: active == Some(d.id.as_str()),
+            can_play: d.can_play,
         }));
         if self.remote.jam().is_some() {
             v.push(PickerEntry::Jam);
@@ -1389,14 +1492,18 @@ impl App {
         v
     }
 
-    fn open_picker(&mut self) {
+    /// Picker row of what the keys control now.
+    fn target_row(&self) -> usize {
         let entries = self.picker_entries();
-        // Start on what the keys control now.
-        let sel = match self.remote.target() {
+        match self.remote.target() {
             Target::Local => 0,
             Target::Device(id) => entries.iter().position(|e| matches!(e, PickerEntry::Device { id: d, .. } if *d == id)).unwrap_or(0),
             Target::Jam(_) => entries.iter().position(|e| *e == PickerEntry::Jam).unwrap_or(0),
-        };
+        }
+    }
+
+    fn open_picker(&mut self) {
+        let sel = self.target_row();
         self.picker = Some(Picker { sel, jam_status: Some("checking for a Jam…".into()) });
         remote::jam_get(self.sp.core().clone(), self.remote_sink(), "device picker");
     }
@@ -1422,18 +1529,8 @@ impl App {
 
     fn pick(&mut self, e: PickerEntry) {
         match e {
-            PickerEntry::Local => {
-                self.picker = None;
-                self.control_local_target();
-            }
-            PickerEntry::Device { id, name, .. } => match self.remote.choose_device(&id) {
-                Ok(()) => {
-                    self.picker = None;
-                    info!("keys control {name} (picked)");
-                    self.notify(format!("keys control {name}"), false);
-                }
-                Err(e) => self.notify(e, false),
-            },
+            PickerEntry::Local => self.move_playback(None),
+            PickerEntry::Device { id, .. } => self.move_playback(Some(&id)),
             PickerEntry::Jam => match self.remote.attach_jam() {
                 Ok(()) => {
                     self.picker = None;
@@ -1456,6 +1553,34 @@ impl App {
             }
         }
         self.refresh_queue_page();
+    }
+
+    /// Playback to device `to` (None: here), or only the keys when it plays there already.
+    fn move_playback(&mut self, to: Option<&str>) {
+        match self.remote.transfer(to, self.local_play(), Instant::now()) {
+            Ok(Pick::Transfer(t)) => {
+                self.picker = None;
+                self.notify(format!("moving playback to {}…", t.to_name), false);
+                match &self.commander {
+                    Some(c) => c.transfer(t),
+                    None => {
+                        if let Some(e) = self.remote.transfer_answered(t.id, Err("not connected".into()), self.local_play()) {
+                            self.transfer_failed(e);
+                        }
+                    }
+                }
+            }
+            Ok(Pick::Control) => {
+                self.picker = None;
+                let on = self.remote.label().unwrap_or_else(|| "local playback".into());
+                info!("keys control {on} (picked)");
+                self.notify(format!("keys control {on}"), false);
+            }
+            Err(e) => {
+                info!("transfer to {} refused: {e}", to.map_or_else(|| "this fastui".into(), |id| self.remote.device_name(id)));
+                self.notify(e, true);
+            }
+        }
     }
 
     fn start_jam_input(&mut self) {

@@ -332,7 +332,7 @@ mod tests {
 
         // n goes to the phone, optimistic: Digital Bath plays at once.
         app.on_key(key('n'));
-        let out = sent.try_recv().unwrap();
+        let out = command(sent.try_recv().unwrap());
         assert_eq!(out.device, "phone");
         assert!(matches!(out.cmds[..], [RemoteCommand::SkipNext]));
         assert_eq!(app.current_track().unwrap().title, "Digital Bath");
@@ -350,7 +350,7 @@ mod tests {
         app.on_key(key('c'));
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
         let s = screen(&t);
-        for want in ["Playback keys control", "▶ This computer (local playback)", "Pixel 9 (smartphone) · playing", "Join a Jam… (paste an invite link)"] {
+        for want in ["Play on (Enter move playback there", "▶ This fastui", "Pixel 9 (smartphone) · playing", "Join a Jam… (paste an invite link)"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
         app.on_key(key('j'));
@@ -360,12 +360,78 @@ mod tests {
         // a on the selected Queue row queues it on the phone.
         let selected = app.top().selected_key();
         app.on_key(key('a'));
-        let out = sent.try_recv().unwrap();
+        let out = command(sent.try_recv().unwrap());
         assert_eq!(out.device, "phone");
         match &out.cmds[..] {
             [RemoteCommand::AddToQueue { track_id }] => assert!(selected.unwrap().contains(track_id.as_str())),
             c => panic!("{c:?}"),
         }
+    }
+
+    fn command(job: crate::remote::Job) -> crate::remote::Outgoing {
+        match job {
+            crate::remote::Job::Command(out) => out,
+            j => panic!("{j:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn transfer_between_devices_from_the_picker() {
+        use crate::remote::{Job, RemoteMsg, Target};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let (commander, mut sent) = crate::remote::Commander::capture();
+        app.commander = Some(commander);
+        let mut t = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let mut state = remote_state();
+        let pc = fastify_core::RemoteDevice { id: "pc".into(), name: "Desktop".into(), kind: "computer".into(), ..state.devices[0].clone() };
+        state.devices.push(pc);
+        app.on_msg(Msg::Remote(RemoteMsg::State(Box::new(state.clone()))), &mut images);
+
+        // The picker opens on the phone; the next row is the PC.
+        app.on_key(key('c'));
+        app.on_key(key('j'));
+        app.on_key(enter);
+        let Job::Transfer(tr) = sent.try_recv().unwrap() else { panic!("no transfer") };
+        assert_eq!((tr.from.as_deref(), tr.to.as_deref()), (Some("phone"), Some("pc")));
+        assert!(app.picker.is_none());
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("Now Playing ⇄ switching to Desktop…"));
+        app.on_key(key('n'));
+        assert!(sent.try_recv().is_err(), "no commands during a switch");
+
+        app.on_msg(Msg::Remote(RemoteMsg::Transferred { id: tr.id, result: Err("503 unavailable".into()) }), &mut images);
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("moving playback to Desktop failed: 503 unavailable") && s.contains("⇄ on Pixel 9"), "{s}");
+
+        app.on_key(key('c'));
+        app.on_key(key('j'));
+        app.on_key(enter);
+        state.active_device_id = Some("pc".into());
+        app.on_msg(Msg::Remote(RemoteMsg::State(Box::new(state))), &mut images);
+        assert_eq!(app.remote.target(), Target::Device("pc".into()));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("⇄ on Desktop"));
+
+        // The list shifts while the picker is open: the selection stays on its device.
+        app.on_key(key('c'));
+        assert_eq!(app.picker.as_ref().unwrap().sel, 2);
+        let mut state = remote_state();
+        state.active_device_id = Some("pc".into());
+        state.devices[0] = fastify_core::RemoteDevice { id: "pc".into(), name: "Desktop".into(), ..state.devices[0].clone() };
+        app.on_msg(Msg::Remote(RemoteMsg::State(Box::new(state))), &mut images);
+        assert_eq!(app.picker.as_ref().unwrap().sel, 1);
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+        // No player/receiver in this app: taking over here is refused, nothing is sent.
+        let _ = sent.try_recv();
+        app.on_key(key('c'));
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.on_key(enter);
+        assert!(sent.try_recv().is_err());
+        assert!(app.notice.as_ref().unwrap().text.contains("isn't a Connect device"));
     }
 
     #[tokio::test]

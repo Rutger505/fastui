@@ -346,7 +346,8 @@ impl Receiver {
 
     /// Run a request on the player, publish the result, then reply (events: no reply).
     /// `load_context`: for a Load, the context its uri names (with a title for the UI).
-    pub fn handle(&mut self, req: IncomingRequest, ctl: Option<&mut Controller>, load_context: Option<ContextInfo>, view: &View) {
+    /// Returns the error the sender got.
+    pub fn handle(&mut self, req: IncomingRequest, ctl: Option<&mut Controller>, load_context: Option<ContextInfo>, view: &View) -> Result<(), String> {
         let what = describe(&req.command);
         let event = is_event(&req.command);
         let result = match ctl {
@@ -357,17 +358,18 @@ impl Receiver {
             }
             None => Err(anyhow!("player not running")),
         };
-        let (ok, note) = match result {
-            Ok(n) => (true, format!("handled: {n}")),
-            Err(e) => (false, format!("failed: {e:#}")),
+        let (outcome, note) = match result {
+            Ok(n) => (Ok(()), format!("handled: {n}")),
+            Err(e) => (Err(format!("{e:#}")), format!("failed: {e:#}")),
         };
         let from = if req.from_device_id.is_empty() { "server" } else { req.from_device_id.as_str() };
         if event {
             info!("connect event #{} {what} from {from} -> {note}", req.id);
         } else {
             debug!("connect request #{} {what} from {from} -> {note}", req.id);
-            self.core.connect_reply(req.id, ok, note);
+            self.core.connect_reply(req.id, outcome.is_ok(), note);
         }
+        outcome
     }
 
     fn set_intent(&mut self, playing: bool, position_ms: Option<u64>) {

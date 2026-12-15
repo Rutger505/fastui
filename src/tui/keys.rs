@@ -264,7 +264,7 @@ actions! {
     Repeat "repeat" "Cycle repeat off/context/track" ["r"];
     AddToQueue "add_to_queue" "Add the selected track to the queue" ["a"];
     RemoveFromQueue "remove_from_queue" "Remove the selected track from the queue (Queue page)" ["d"];
-    Devices "devices" "Pick what the playback keys control: local, a Connect device, a Jam" ["c"];
+    Devices "devices" "Devices: move playback to another device or here, control a Jam" ["c"];
     ControlLocal "control_local" "Playback keys back to local playback (the remote keeps playing)" ["C"];
     JoinJam "join_jam" "Join a Jam as a remote (paste its invite link)" ["J"];
     Like "like" "Like/unlike the playing track" ["x"];
