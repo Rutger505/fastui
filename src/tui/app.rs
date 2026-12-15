@@ -1180,7 +1180,6 @@ impl App {
             Control::VolumeBy(d) => return self.volume(d),
             _ => {}
         }
-        let pos = self.position_ms();
         let Some(ctl) = &mut self.ctl else {
             self.notify("player not ready".into(), true);
             return;
@@ -1188,7 +1187,7 @@ impl App {
         match c {
             Control::PlayPause | Control::SeekBy(_) | Control::VolumeBy(_) => unreachable!("handled above"),
             Control::Next => ctl.next("key"),
-            Control::Previous => ctl.previous(pos, "key"),
+            Control::Previous => ctl.previous("key"),
             Control::Shuffle => {
                 ctl.toggle_shuffle();
                 let on = ctl.queue.shuffle();

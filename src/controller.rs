@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use crate::history::ShuffleStore;
 use crate::models::{ContextInfo, Track};
 use crate::player::{PlayRequest, Player, PlayerEvent, Prefetcher};
-use crate::queue::{Advance, PREVIOUS_RESTARTS_AFTER_MS, Queue, Repeat, Upcoming};
+use crate::queue::{Advance, Queue, Repeat, Upcoming};
 use crate::spotify::Spotify;
 
 /// Tracks downloaded ahead into the audio cache (Fastify: 3).
@@ -155,12 +155,8 @@ impl Controller {
         }
     }
 
-    /// Restart when the track played longer than 3 s, else the previous track.
-    pub fn previous(&mut self, position_ms: u64, source: &'static str) {
-        if position_ms > PREVIOUS_RESTARTS_AFTER_MS {
-            self.player.seek(0, source);
-            return;
-        }
+    /// The previous track, however long the current one played (first track: from the start).
+    pub fn previous(&mut self, source: &'static str) {
         if self.queue.previous().is_some() {
             self.start_current(source);
         }

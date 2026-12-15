@@ -32,6 +32,9 @@ use crate::queue::{Item, Origin, Queue, Repeat, Uid};
 
 /// Published history/upcoming window (Spotify's and Fastify's limits).
 pub const MAX_PREV: usize = 10;
+/// A remote's "previous" restarts the track when it played longer than this, like Spotify's
+/// own clients. The `p` key always goes back.
+const PREVIOUS_RESTARTS_AFTER_MS: u64 = 3_000;
 pub const MAX_NEXT: usize = 80;
 /// Device type in other clients' pickers.
 pub const DEVICE_TYPE: &str = "computer";
@@ -450,8 +453,12 @@ impl Receiver {
                 if !has_track {
                     return Err(anyhow!("nothing loaded"));
                 }
-                let restart = view.position_ms > crate::queue::PREVIOUS_RESTARTS_AFTER_MS;
-                ctl.previous(view.position_ms, SOURCE);
+                let restart = view.position_ms > PREVIOUS_RESTARTS_AFTER_MS;
+                if restart {
+                    ctl.player().seek(0, SOURCE);
+                } else {
+                    ctl.previous(SOURCE);
+                }
                 // A restart is a seek: the play state stays.
                 self.set_intent(if restart { playing } else { true }, Some(0));
                 if restart { "restart" } else { "previous" }.into()

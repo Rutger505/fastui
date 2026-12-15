@@ -21,8 +21,6 @@ use crate::models::{ContextInfo, ContextRef, Track};
 
 /// Autoplay is fetched when at most this many context tracks are left (Fastify: 1).
 pub const AUTOPLAY_WHEN_LEFT: usize = 1;
-/// "Previous" restarts the current track when it played longer than this.
-pub const PREVIOUS_RESTARTS_AFTER_MS: u64 = 3_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Repeat {
@@ -287,8 +285,7 @@ impl Queue {
         self.current().cloned()
     }
 
-    /// Go back one track (the caller restarts the current one instead when it played longer
-    /// than [`PREVIOUS_RESTARTS_AFTER_MS`]). At the start: the first track again.
+    /// Go back one track. At the start: the first track again.
     pub fn previous(&mut self) -> Option<Track> {
         if self.playing_queued.take().is_some() {
             // The context track before the queued one already played: back to it.
