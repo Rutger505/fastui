@@ -1,5 +1,5 @@
 //! tracing setup. Always the log file (`~/.local/state/fastui/fastui.log`); the TUI owns the
-//! terminal, so stderr only for headless CLI commands. The core logs via the `log` crate: bridged
+//! terminal, so stderr only for headless CLI commands (always for update/setup: journal). The core logs via the `log` crate: bridged
 //! (tracing-log), so its lines land in the same file.
 //! Filter: RUST_LOG, else config `log_level`, else [`DEFAULT`] (debug for our code + the core,
 //! info for librespot and third-party plumbing).
@@ -58,7 +58,8 @@ pub fn init(log_file: &Path, config_level: Option<&str>, stderr: bool) -> Result
     let filter_layer = parsed.unwrap_or_else(|_| EnvFilter::new(DEFAULT));
 
     let file_layer = fmt::layer().with_writer(writer).with_ansi(false).with_target(true);
-    let stderr_layer = stderr.then(|| fmt::layer().with_writer(std::io::stderr).with_target(true).boxed());
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let stderr_layer = stderr.then(|| fmt::layer().with_writer(std::io::stderr).with_ansi(ansi).with_target(true).boxed());
     tracing_subscriber::registry()
         .with(filter_layer)
         .with(file_layer)

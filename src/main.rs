@@ -17,6 +17,7 @@ use fastui::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use fastui::spotify::{self, Spotify};
 use fastui::logging;
 use fastui::tui;
+use fastui::update;
 
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FASTUI_COMMIT_SHORT"), ")");
 const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\ncommit ", env!("FASTUI_COMMIT"));
@@ -24,6 +25,9 @@ const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\ncommit ", env!(
 #[derive(Parser)]
 #[command(name = "fastui", version = VERSION, long_version = LONG_VERSION, about)]
 struct Cli {
+    /// Print the embedded git commit and exit (the updater's check of an installed binary).
+    #[arg(long, hide = true)]
+    build_commit: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -52,11 +56,34 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         seek_ms: u64,
     },
+    /// Install the latest GitHub main (cargo install from a kept clone + build cache).
+    Update,
+    /// Long-running update checker for the systemd user unit (see `fastui setup`).
+    UpdateListen,
+    /// Installed vs latest commit, failed-update state, listener unit state.
+    UpdateStatus,
+    /// Write and enable the systemd user unit `fastui-update` (auto-update listener).
+    Setup {
+        /// Also (re)start it now.
+        #[arg(long)]
+        now: bool,
+    },
+}
+
+impl Cmd {
+    /// Update/setup commands: no Spotify core, logs to stderr too (journal under systemd).
+    fn is_update(&self) -> bool {
+        matches!(self, Cmd::Update | Cmd::UpdateListen | Cmd::UpdateStatus | Cmd::Setup { .. })
+    }
 }
 
 fn main() {
     let started = Instant::now();
     let cli = Cli::parse();
+    if cli.build_commit {
+        println!("{}", env!("FASTUI_COMMIT"));
+        return;
+    }
     if let Err(e) = run(cli, started) {
         eprintln!("fastui: {e:#}");
         std::process::exit(1);
@@ -69,14 +96,49 @@ fn run(cli: Cli, started: Instant) -> Result<()> {
     let config = Config::load(&paths.config_file())?;
     // Headless commands may log to stderr too; the TUI never (it owns the terminal).
     let headless = cli.cmd.is_some();
-    let _log_guard = logging::init(&paths.log_file(), config.log_level.as_deref(), headless && std::env::var_os("FASTUI_STDERR_LOG").is_some())?;
+    let update = cli.cmd.as_ref().is_some_and(Cmd::is_update);
+    let stderr = update || (headless && std::env::var_os("FASTUI_STDERR_LOG").is_some());
+    let log_guard = logging::init(&paths.log_file(), config.log_level.as_deref(), stderr)?;
     info!("fastui {VERSION} starting, data {}", paths.data_dir.display());
+    if let Some(cmd) = cli.cmd.as_ref().filter(|c| c.is_update()) {
+        let result = run_update_cmd(cmd, &paths);
+        match result {
+            // update-listen after a successful update: flush the log, become the new binary.
+            Ok(Some(bin)) => {
+                drop(log_guard);
+                return Err(update::listen::reexec(&bin));
+            }
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                error!("fatal: {e:#}");
+                return Err(e);
+            }
+        }
+    }
+    let _log_guard = log_guard;
     // Logged while the log guard is still alive.
     let result = run_cmd(cli.cmd, paths, config, started);
     if let Err(e) = &result {
         error!("fatal: {e:#}");
     }
     result
+}
+
+/// Update/setup commands; Some(bin): re-exec into it (update-listen after an update).
+fn run_update_cmd(cmd: &Cmd, paths: &Paths) -> Result<Option<std::path::PathBuf>> {
+    if let Cmd::Setup { now } = cmd {
+        update::setup::run(*now)?;
+        return Ok(None);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().context("starting the tokio runtime")?;
+    rt.block_on(async {
+        match cmd {
+            Cmd::Update => update::install(paths).await.map(|()| None),
+            Cmd::UpdateListen => update::listen::run(paths).await.map(Some),
+            Cmd::UpdateStatus => update::status(paths).await.map(|()| None),
+            _ => unreachable!("not an update command"),
+        }
+    })
 }
 
 fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config, started: Instant) -> Result<()> {
@@ -93,6 +155,7 @@ fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config, started: Instant) -> 
     rt.block_on(async move {
         let core = spotify::open_core(&paths, config.audio_cache_mb)?;
         match cmd {
+            Cmd::Update | Cmd::UpdateListen | Cmd::UpdateStatus | Cmd::Setup { .. } => unreachable!("handled in run"),
             Cmd::Login => {
                 let user = spotify::login(&core).await?;
                 println!("Logged in as {user}. Credentials: {}", paths.data_dir.display());

@@ -18,13 +18,15 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 - `src/queue.rs` pure queue model; `src/controller.rs` queue ↔ player ↔ service glue; `src/history.rs` history/played contexts/shuffle per context.
 - `src/spotify.rs` service (cache-first snapshots, login); `src/covers.rs`; `src/models.rs` serde models converted from core records.
 - `src/tui/`: `mod.rs` startup + event loop, `app.rs` state/keys → actions/loading, `pages.rs` page items + selection/scroll/filter, `ui.rs` drawing, `images.rs` cover cache, `keys.rs` keymap + `[keys]`, `focus.rs` spatial pane moves, `term.rs` terminal/stderr/alsa.
-- `build.rs` embeds the git commit (`FASTUI_COMMIT`, `--version`), for the later auto-update.
+- `build.rs` embeds the git commit (`FASTUI_COMMIT`, `--version`, hidden `--build-commit`).
+- `src/update/`: `mod.rs` `fastui update` (clone + `cargo install --path`, verify), status, failed state; `listen.rs` `update-listen` (checks, schedule, re-exec); `push.rs` ntfy push stream; `setup.rs` systemd user unit. README "Updates".
 
 ## Testing
 
 - TUI in tmux: `tmux new-session -d -s fastui-test -x 160 -y 45 'FASTUI_NULL_SINK=1 FASTUI_DATA_DIR=… ./target/debug/fastui'`, `send-keys`, `capture-pane -p`. Covers are halfblocks there. Leave ~0.3 s between `Escape` and the next key (legacy input reads Esc+key as Alt+key).
 - Headless: `fastui play <uri> --null-sink` (no sound card needed), `fastui recent`. `FASTUI_DATA_DIR`/`FASTUI_CACHE_DIR` = separate account/test dirs; `FASTUI_STDERR_LOG=1` = logs on stderr.
 - Never start/stop playback on Rutger's other devices; no Connect here.
+- Updates: `CARGO_INSTALL_ROOT=/tmp/…` + `FASTUI_UPDATE_URL=<local bare repo with main>` + `FASTUI_CACHE_DIR`/`FASTUI_STATE_DIR`; setup: `XDG_CONFIG_HOME=/tmp/…` + `FASTUI_SETUP_NO_SYSTEMCTL=1`. Never into the real cargo root / user units on a test machine.
 
 ## Pitfalls
 
@@ -39,3 +41,7 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 - Kitty covers are unicode placeholders whose fg colour encodes the image id: never restyle cover cells (selection bg goes on the text area only).
 - Recently played from Spotify has no artists (the core drops them): Home shows artists only when played in fastui.
 - Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot).
+- Never `cargo install --git` with a kept `--target-dir`: git sources aren't content-fingerprinted, it reinstalls the old build. `update` clones + `cargo install --path`.
+- Update check compares the INSTALLED binary's `--build-commit`, never the running listener's `COMMIT` (stale after an update until it re-execs). Old binaries without `--build-commit` count as outdated.
+- `update-listen` picks `systemd-run` when INVOCATION_ID is set (any systemd unit, also e.g. buildq's): build output then lands in `journalctl --user -u fastui-update-run`, not on its stderr.
+- User units can't really order after `network-online.target` (system target): the startup check backoff is what covers boot without DNS.
