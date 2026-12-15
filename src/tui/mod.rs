@@ -319,7 +319,7 @@ mod tests {
         app.on_msg(Msg::Remote(crate::remote::RemoteMsg::Meta { ids, result: Ok(tracks) }), &mut images);
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
         let s = screen(&t);
-        for want in ["Now Playing ⇄ on Pixel 9", "c devices · C local", "Change", "▶ playing", "vol 50%"] {
+        for want in ["Now Playing ⇄ on Pixel 9", "c devices", "Change", "▶ playing", "vol 50%"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
 
@@ -337,23 +337,13 @@ mod tests {
         assert!(matches!(out.cmds[..], [RemoteCommand::SkipNext]));
         assert_eq!(app.current_track().unwrap().title, "Digital Bath");
 
-        // C: back to local; keys don't reach the phone any more.
-        app.on_key(key('C'));
-        assert_eq!(app.remote.target(), Target::Local);
-        app.on_key(key('n'));
-        assert!(sent.try_recv().is_err(), "local next must not go to the phone");
-        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
-        let s = screen(&t);
-        assert!(s.contains("Now Playing on this computer · Pixel 9 playing (c to control)"), "{s}");
-
         // c: picker; the phone is the second entry.
         app.on_key(key('c'));
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
         let s = screen(&t);
-        for want in ["Play on (Enter move playback there", "▶ This fastui", "Pixel 9 (smartphone) · playing", "Join a Jam… (paste an invite link)"] {
+        for want in ["Play on (Enter move playback there", "This fastui", "▶ Pixel 9 (smartphone) · playing"] {
             assert!(s.contains(want), "missing {want:?} in\n{s}");
         }
-        app.on_key(key('j'));
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(app.picker.is_none());
         assert_eq!(app.remote.target(), Target::Device("phone".into()));
@@ -435,21 +425,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn jam_invite_input() {
+    async fn jam_joined_elsewhere_takes_the_keys() {
+        use crate::remote::{RemoteMsg, Target};
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut images, _rx) = test_app(dir.path());
+        let (commander, mut sent) = crate::remote::Commander::capture();
+        app.commander = Some(commander);
         let mut t = Terminal::new(TestBackend::new(140, 36)).unwrap();
-        app.on_key(key('J'));
-        assert_eq!(app.input, Some(app::Input::JamInvite));
-        for c in "https://spotify.link/x q".chars() {
-            app.on_key(key(c));
-        }
+        app.on_msg(Msg::Remote(RemoteMsg::State(Box::new(remote_state()))), &mut images);
+        let jam = fastify_core::JamInfo {
+            session_id: "s1".into(),
+            host_name: "Sam".into(),
+            host_device_id: "kitchen".into(),
+            host_device_name: "Kitchen".into(),
+            ..Default::default()
+        };
+        app.on_msg(Msg::Remote(RemoteMsg::Jam { cause: "push".into(), result: Ok(Some(jam)) }), &mut images);
+        assert_eq!(app.remote.target(), Target::Jam("s1".into()));
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
-        assert!(screen(&t).contains("Jam invite link: https://spotify.link/x q█"));
+        let s = screen(&t);
+        assert!(s.contains("⇄ on Jam · Sam on Kitchen"), "{s}");
+        app.on_key(key('n'));
+        assert_eq!(command(sent.try_recv().unwrap()).device, "kitchen");
+
+        app.on_key(key('c'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("▶ Jam · Sam's") && s.contains("Leave the Jam") && !s.contains("Join a Jam"), "{s}");
         app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        assert_eq!(app.input, None);
-        assert!(app.invite_text.is_empty());
-        assert!(!app.quit, "q was text");
+
+        app.on_msg(Msg::Remote(RemoteMsg::JamPush { reason: "SESSION_DELETED".into() }), &mut images);
+        assert_eq!(app.remote.target(), Target::Device("phone".into()));
     }
 
     #[tokio::test]
