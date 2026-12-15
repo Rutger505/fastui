@@ -15,6 +15,7 @@ use super::focus::{self, Dir, Pane};
 use super::images::ImgKey;
 use super::keys::{Action, Chord, Code, Feed, Keymap};
 use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, Tab, TrackRole};
+use crate::connect;
 use crate::controller::Controller;
 use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::player::{PlayState, PlayerEvent, Status};
@@ -35,6 +36,8 @@ pub enum Msg {
     Lyrics { track_id: String, result: Result<Option<Lyrics>, String> },
     LikeDone { track: Track, liked: bool, result: Result<(), String> },
     Connected(Result<String, String>),
+    /// A Spotify Connect request/event for the local player.
+    ConnectRequest(Box<fastify_core::IncomingRequest>),
 }
 
 pub enum LyricsState {
@@ -58,6 +61,8 @@ pub struct Notice {
 pub struct App {
     pub sp: Arc<Spotify>,
     pub ctl: Option<Controller>,
+    /// Spotify Connect receiver (None: disabled or no player).
+    pub connect: Option<connect::Receiver>,
     tx: mpsc::UnboundedSender<Msg>,
     pub keymap: Keymap,
     pub focus: Pane,
@@ -103,6 +108,7 @@ impl App {
         Self {
             sp,
             ctl: None,
+            connect: None,
             tx,
             keymap,
             focus: Pane::Main,
@@ -311,6 +317,7 @@ impl App {
                     self.notify(e, true);
                 }
             },
+            Msg::ConnectRequest(req) => self.on_connect_request(*req),
             Msg::Connected(r) => {
                 match r {
                     Ok(u) => {
@@ -326,6 +333,57 @@ impl App {
                 self.dirty = true;
             }
         }
+    }
+
+    // --- Spotify Connect ---
+
+    fn on_connect_request(&mut self, req: fastify_core::IncomingRequest) {
+        let load_context = match &req.command {
+            fastify_core::ConnectRequest::Load { context_uri: Some(uri), .. } => connect::context_ref(uri).map(|c| self.context_info(c)),
+            _ => None,
+        };
+        let position_ms = self.position_ms();
+        let Some(receiver) = &mut self.connect else {
+            warn!("connect request #{} dropped: receiver not running", req.id);
+            return;
+        };
+        let view = connect::View { status: &self.status, position_ms, username: self.username.as_deref() };
+        receiver.handle(req, self.ctl.as_mut(), load_context, &view);
+        self.refresh_queue_page();
+        self.dirty = true;
+    }
+
+    /// Publish the player state to Spotify Connect when it changed (after every event).
+    pub fn sync_connect(&mut self) {
+        let position_ms = self.position_ms();
+        if let Some(receiver) = &mut self.connect {
+            let view = connect::View { status: &self.status, position_ms, username: self.username.as_deref() };
+            receiver.sync(self.ctl.as_ref(), &view);
+        }
+    }
+
+    /// Header for a context another device plays here: what the library/Home know, else a
+    /// generic title.
+    fn context_info(&self, c: ContextRef) -> ContextInfo {
+        if c == ContextRef::Liked {
+            return ContextInfo::liked();
+        }
+        let key = c.key();
+        if let Some(p) = self.library().iter().find(|p| ContextRef::Playlist(p.id.clone()) == c) {
+            return p.info();
+        }
+        if let Some(Data::Recent(recent)) = self.data.get(&DataKey::Recent)
+            && let Some(p) = recent.iter().find(|p| p.info.context.key() == key)
+        {
+            return p.info.clone();
+        }
+        let kind = match c {
+            ContextRef::Playlist(_) => "Playlist",
+            ContextRef::Album(_) => "Album",
+            ContextRef::Artist(_) => "Artist",
+            _ => "Spotify Connect",
+        };
+        ContextInfo { context: c, title: kind.into(), subtitle: String::new(), image_url: None }
     }
 
     pub fn on_player(&mut self, ev: &PlayerEvent) {

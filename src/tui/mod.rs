@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
+use crate::connect;
 use crate::controller::Controller;
 use crate::history::ShuffleStore;
 use crate::paths::Paths;
@@ -91,6 +92,20 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
             app.notify(format!("player failed to start: {e:#}"), true);
         }
     }
+    if !config.connect.enabled {
+        debug!("connect: disabled in the config");
+    } else if app.ctl.is_some() {
+        let tx = tx.clone();
+        match connect::Receiver::start(sp.core().clone(), config.connect.name.clone(), move |r| tx.send(Msg::ConnectRequest(Box::new(r))).is_ok()) {
+            Ok(r) => app.connect = Some(r),
+            Err(e) => {
+                warn!("connect receiver failed to start: {e:#}");
+                app.notify(format!("Spotify Connect: {e:#}"), true);
+            }
+        }
+    } else {
+        debug!("connect: no player, not listed as a device");
+    }
     app.start_background();
     draw(&mut term, &mut app, &mut images)?;
 
@@ -132,6 +147,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
         while let Ok(m) = rx.try_recv() {
             app.on_msg(m, &mut images);
         }
+        app.sync_connect();
         if app.quit {
             break;
         }
@@ -141,6 +157,9 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
         }
     }
     info!("quit");
+    if let Some(r) = app.connect.take() {
+        r.shutdown().await;
+    }
     if let Some(ctl) = &app.ctl {
         ctl.player().shutdown();
     }

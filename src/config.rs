@@ -24,6 +24,23 @@ pub struct Config {
     pub covers: bool,
     /// TUI key bindings: action → keys (vim notation), replacing that action's defaults.
     pub keys: BTreeMap<String, Vec<String>>,
+    /// Spotify Connect receiver.
+    pub connect: ConnectConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectConfig {
+    /// Listed as a Connect device (computer) other clients can play on while the TUI runs.
+    pub enabled: bool,
+    /// Name in other devices' pickers.
+    pub name: String,
+}
+
+impl Default for ConnectConfig {
+    fn default() -> Self {
+        Self { enabled: true, name: "fastui".into() }
+    }
 }
 
 impl Default for Config {
@@ -36,6 +53,7 @@ impl Default for Config {
             volume: 100,
             covers: true,
             keys: BTreeMap::new(),
+            connect: ConnectConfig::default(),
         }
     }
 }
@@ -79,6 +97,17 @@ mod tests {
         assert_eq!(c.normalisation_level, NormalisationLevel::Loud);
         assert!(c.normalisation);
         assert_eq!(c.volume, 100);
+        assert!(c.connect.enabled);
+        assert_eq!(c.connect.name, "fastui");
+    }
+
+    #[test]
+    fn connect_section() {
+        let c: Config = toml::from_str("[connect]\nname = \"desk\"").unwrap();
+        assert!(c.connect.enabled);
+        assert_eq!(c.connect.name, "desk");
+        let c: Config = toml::from_str("[connect]\nenabled = false").unwrap();
+        assert!(!c.connect.enabled);
     }
 
     #[test]
