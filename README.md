@@ -13,12 +13,13 @@ Requirements: Rust (stable, see `rust-version` in Cargo.toml), ALSA headers (`al
 plays it through `pipewire-alsa`), git.
 
 ```bash
-cargo install --git https://github.com/Rutger505/fastui --locked
+cargo install --locked --git https://github.com/Rutger505/fastui && fastui setup --now
 fastui login     # opens the browser (xdg-open; the URL is printed too)
 fastui --version # version + git commit
 ```
 
 `--locked` matters: `vergen` is pinned to 9.0.6 in Cargo.lock (9.1 breaks librespot's build.rs).
+`fastui setup --now` enables auto-updates (below); skip it to update by hand with `fastui update`.
 
 ## Use
 
@@ -67,12 +68,48 @@ while typing in the search box; Escape is never needed for that.
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
 - `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/`<C-c>`: quit
 
+## Updates
+
+fastui follows GitHub `main`; every push to main is a release.
+
+- `fastui update`: shallow clone/fetch of main into `~/.cache/fastui/src`, then `cargo install
+  --path <src> --locked --force --target-dir ~/.cache/fastui/target` (kept build cache: only
+  changed crates rebuild, ~2 min for a fastui-only change). Installs into the cargo root the
+  running fastui lives in (`<root>/bin/fastui`), else cargo's default root (CARGO_INSTALL_ROOT,
+  CARGO_HOME, `~/.cargo`; a cargo config `install.root` isn't read). Afterwards the installed
+  binary's commit (hidden `--build-commit`) must equal the fetched one, else it fails. Already up
+  to date: says so, exit 0. One at a time (`~/.cache/fastui/update.lock`; a second one waits,
+  then usually finds nothing to do). A running TUI keeps running the old binary.
+- `fastui update-listen`: the checker, run by the systemd user unit `fastui-update`. Check =
+  `git ls-remote` main vs the commit of the installed binary (`<root>/bin/fastui
+  --build-commit`). When: at start (failed checks retry after 5 s, doubling up to 5 min, until
+  one succeeds: boot without DNS; later failures retry after 5 min), on every push to main (GitHub
+  webhook → ntfy.sh topic `rutger505-fastui-e62425a0940f322f`, message `{{.ref}} {{.after}}`;
+  other refs ignored), on every (re)connect of that stream, and every 30 min as fallback. Any
+  differing commit updates (no filter on what changed). Outdated: `fastui update` as transient
+  unit `fastui-update-run` (`systemd-run --user --wait`) when the listener runs under systemd,
+  else as a child process. Success: the listener re-execs the new binary (same pid). Failure:
+  that commit is retried after 30 min, a newer one at once (`~/.local/state/fastui/update.failed`,
+  `<sha> <unix secs>`).
+- `fastui setup [--now]`: writes `~/.config/systemd/user/fastui-update.service` (ExecStart = the
+  installed fastui + `update-listen`, PATH with cargo's dir, CARGO_HOME/RUSTUP_HOME when set),
+  `daemon-reload`, `enable`; `--now` also (re)starts it. Safe to rerun (e.g. after moving the
+  cargo root).
+- `fastui update-status`: running, installed and latest commit, update state, listener state.
+- Logs: `journalctl --user -u fastui-update` (listener), `-u fastui-update-run` (build output),
+  and `fastui.log`.
+
+Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `main`),
+`CARGO_INSTALL_ROOT`, `FASTUI_SETUP_NO_SYSTEMCTL=1` (setup only writes the unit; with
+`XDG_CONFIG_HOME` for the unit dir).
+
 ## Paths
 
 - Config: `~/.config/fastui/config.toml`
 - Data (credentials, key store, `history.json`, `played_contexts.json`, `shuffle.json`):
   `~/.local/share/fastui`
 - Cache (audio `audio/`, covers `covers/`, library snapshots `library/`): `~/.cache/fastui`
+- State: `update.failed` (auto-update)
 - Log: `~/.local/state/fastui/fastui.log` (`fastui.log.1` = previous, rotated at 8 MB);
   `stderr.log` next to it catches anything printed to stderr while the TUI runs
 
@@ -126,7 +163,7 @@ A key taken by an override is removed from the action that had it.
 ## Logging
 
 File only (the TUI owns the terminal); `FASTUI_STDERR_LOG=1` mirrors it to stderr for headless
-commands. Default filter: debug for fastui and the core, info for librespot and the rest.
+commands. `update`, `update-listen`, `update-status`, `setup` always log to stderr too (journal). Default filter: debug for fastui and the core, info for librespot and the rest.
 
 - INFO: one line per external event: play/pause/seek/skip with their source, track changes,
   logins, likes, autoplay, errors.

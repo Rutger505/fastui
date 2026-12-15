@@ -243,7 +243,7 @@ fn lock(cache: &Path) -> Result<std::fs::File> {
 async fn run_ok(cmd: &mut Command, what: &str) -> Result<()> {
     let t = Instant::now();
     debug!("update: {what}");
-    let status = cmd.stdin(Stdio::null()).status().await.with_context(|| format!("start {what}"))?;
+    let status = cmd.stdin(Stdio::null()).status().await.with_context(|| format!("start {what} (on PATH?)"))?;
     if !status.success() {
         bail!("{what}: {status}");
     }
@@ -322,8 +322,7 @@ pub async fn install(paths: &Paths) -> Result<()> {
             .arg(&target_dir),
         "cargo install",
     )
-    .await
-    .context("cargo on PATH?")?;
+    .await?;
     // Guard against a stale build: the binary just installed must report the fetched commit.
     let after = installed_commit(&target.bin).await?;
     if after != head {
@@ -364,7 +363,10 @@ pub async fn status(paths: &Paths) -> Result<()> {
     };
     println!("state      {state}");
     let listener = match std::process::Command::new("systemctl").args(["--user", "is-active", setup::UNIT]).output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Ok(o) => match String::from_utf8_lossy(&o.stdout).trim() {
+            "" => format!("unknown (systemctl --user: {}, {})", o.status, String::from_utf8_lossy(&o.stderr).trim()),
+            s => s.to_string(),
+        },
         Err(e) => format!("unknown ({e})"),
     };
     println!("listener   {listener} ({}, journalctl --user -u {})", setup::UNIT, setup::UNIT);
