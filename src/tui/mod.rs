@@ -285,7 +285,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_device_indicator_queue_and_routing() {
-        use crate::remote::{Route, Target};
+        use crate::remote::Target;
         use fastify_core::RemoteCommand;
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut images, _rx) = test_app(dir.path());
@@ -314,7 +314,7 @@ mod tests {
         // n goes to the phone, optimistic: Digital Bath plays at once.
         app.on_key(key('n'));
         let out = sent.try_recv().unwrap();
-        assert_eq!(out.route, Route::Device("phone".into()));
+        assert_eq!(out.device, "phone");
         assert!(matches!(out.cmds[..], [RemoteCommand::SkipNext]));
         assert_eq!(app.current_track().unwrap().title, "Digital Bath");
 
@@ -342,7 +342,7 @@ mod tests {
         let selected = app.top().selected_key();
         app.on_key(key('a'));
         let out = sent.try_recv().unwrap();
-        assert_eq!(out.route, Route::Device("phone".into()));
+        assert_eq!(out.device, "phone");
         match &out.cmds[..] {
             [RemoteCommand::AddToQueue { track_id }] => assert!(selected.unwrap().contains(track_id.as_str())),
             c => panic!("{c:?}"),

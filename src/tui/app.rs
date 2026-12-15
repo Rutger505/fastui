@@ -448,10 +448,11 @@ impl App {
             } else {
                 Repeat::Off
             };
-            let volume = match self.remote.target() {
-                Target::Device(id) => s.devices.iter().find(|d| d.id == id && d.volume_steps > 0).map(|d| ((d.volume as u64 * 100 + 32_767) / 65_535) as u8),
-                _ => None,
-            };
+            let volume = self
+                .remote
+                .control_device()
+                .and_then(|id| s.devices.iter().find(|d| d.id == id && d.volume_steps > 0))
+                .map(|d| ((d.volume as u64 * 100 + 32_767) / 65_535) as u8);
             let from = s.context_uri.as_deref().and_then(|u| self.context_title(u));
             let duration_ms = if s.duration_ms > 0 { s.duration_ms } else { self.remote.current_track().map_or(0, |t| t.duration_ms) };
             return Playback { state, duration_ms, shuffle: s.shuffle, repeat, volume, from };

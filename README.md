@@ -87,7 +87,8 @@ tracks and contexts) go to one target:
   device can be picked.
 - **A Jam** (guest, control mode: the host's speaker plays): `J` + invite link
   (open.spotify.com/spotify.link/`spotify:socialsession:`), or the account's current Jam in the
-  `c` picker. Commands go to the Jam (`jam_command`); volume isn't a Jam command. Leave via the
+  `c` picker. Commands are plain Connect commands to the host's device (like Fastify's CONTROL
+  mode; `jam_command` is only for listening here), volume included. Leave via the
   picker (the account leaves). No hosting.
 
 Indicator: the bar title says `⇄ on <device>` / `⇄ on Jam · <host> on <device>` while remote,
@@ -142,8 +143,8 @@ Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `m
 
 Overrides (tests, a second account): `FASTUI_CONFIG_DIR`, `FASTUI_DATA_DIR`, `FASTUI_CACHE_DIR`,
 `FASTUI_STATE_DIR`. `FASTUI_NULL_SINK=1`: the TUI decodes without an audio device.
-`FASTUI_CONNECT_ONLY=<device id>`: remote commands only to that Connect device, no Jam
-commands/joins (tests on a real account).
+`FASTUI_CONNECT_ONLY=<device id>`: remote commands only to that Connect device (also when
+it's a Jam's host device), no Jam joins (tests on a real account).
 
 ## Config
 

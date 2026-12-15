@@ -7,8 +7,9 @@
 //!   (one serial command queue, so `n n` arrives in order), Jam get/join/leave, metadata.
 //!
 //! fastui only observes the cluster: it's no Connect device itself, so other devices don't see
-//! its local playback. Jams: guest in CONTROL mode only (`listen_here = false`); commands go to
-//! the Jam (`jam_command`), now playing comes from the cluster like for any device.
+//! its local playback. Jams: guest in CONTROL mode only (`listen_here = false`); commands are
+//! plain Connect commands to the host's device (`JamInfo::host_device_id`), now playing comes
+//! from the cluster like for any device (`jam_command` is only for listening here, unsupported).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -30,7 +31,7 @@ const META_MAX: usize = 3000;
 const VOLUME_MAX: u32 = 65_535;
 /// Play without a context hands the device this many tracks from the start one.
 const PLAY_LIST_MAX: usize = 200;
-/// Test override: device commands only to this Connect device id, no Jam commands at all.
+/// Test override: commands only to this Connect device id (also a Jam host's device).
 pub const ONLY_ENV: &str = "FASTUI_CONNECT_ONLY";
 
 /// What the playback keys control.
@@ -43,16 +44,10 @@ pub enum Target {
     Jam(String),
 }
 
-/// Where a remote command goes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Route {
-    Device(String),
-    Jam(String),
-}
-
 #[derive(Debug, Clone)]
 pub struct Outgoing {
-    pub route: Route,
+    /// Connect device id the commands go to (a Jam's host device for a Jam).
+    pub device: String,
     /// Sent in order; the first failure stops the rest.
     pub cmds: Vec<RemoteCommand>,
     pub label: String,
@@ -168,6 +163,16 @@ impl Remote {
 
     pub fn is_remote(&self) -> bool {
         self.target() != Target::Local
+    }
+
+    /// The Connect device the keys' commands go to: the target device, or a Jam's host device.
+    /// None: local, or a Jam without a known host device.
+    pub fn control_device(&self) -> Option<String> {
+        match self.target() {
+            Target::Local => None,
+            Target::Device(id) => Some(id),
+            Target::Jam(_) => self.jam.as_ref().map(|j| j.host_device_id.clone()).filter(|id| !id.is_empty()),
+        }
     }
 
     pub fn state(&self) -> Option<&RemoteState> {
@@ -371,20 +376,26 @@ impl Remote {
 
     /// The commands for `a` on the current target, with the optimistic change applied.
     pub fn command(&mut self, a: Action, now: u64) -> Result<Outgoing, String> {
-        let (route, to) = match self.target() {
+        let (device, to) = match self.target() {
             Target::Local => return Err("keys control local playback".into()),
             Target::Device(id) => {
                 let to = self.device_name(&id);
-                (Route::Device(id), to)
+                (id, to)
             }
-            Target::Jam(s) => (Route::Jam(s), self.label().unwrap_or_else(|| "Jam".into())),
+            Target::Jam(s) => {
+                let to = self.label().unwrap_or_else(|| "Jam".into());
+                let Some(id) = self.control_device() else {
+                    warn!("Jam {s}: host device unknown, command refused");
+                    return Err(format!("{to}: the host's device is unknown (nothing playing in the Jam?)"));
+                };
+                (id, to)
+            }
         };
-        match (&self.only, &route) {
-            (None, _) => {}
-            (Some(only), Route::Device(id)) if only == id => {}
-            (Some(only), _) => return Err(format!("{ONLY_ENV}={only}: refusing a command to {to}")),
+        if let Some(only) = &self.only
+            && only != &device
+        {
+            return Err(format!("{ONLY_ENV}={only}: refusing a command to {to}"));
         }
-        let jam = matches!(route, Route::Jam(_));
         let pos = self.position(now);
         let mut meta_add = Vec::new();
         let s = self.view.as_mut();
@@ -449,12 +460,8 @@ impl Remote {
                 (vec![RemoteCommand::SetRepeat { context, track }], format!("repeat {name}"))
             }
             Action::VolumeBy(p) => {
-                if jam {
-                    return Err("volume isn't a Jam command".into());
-                }
-                let Route::Device(id) = &route else { unreachable!() };
                 let s = s.ok_or("no device state yet")?;
-                let d = s.devices.iter_mut().find(|d| &d.id == id).ok_or("device not in the cluster")?;
+                let d = s.devices.iter_mut().find(|d| d.id == device).ok_or("device not in the cluster")?;
                 if d.volume_steps == 0 {
                     return Err(format!("{} has a fixed volume", d.name));
                 }
@@ -518,7 +525,7 @@ impl Remote {
         for t in meta_add {
             self.meta.insert(t.id.clone(), t);
         }
-        Ok(Outgoing { route, cmds, label, to })
+        Ok(Outgoing { device, cmds, label, to })
     }
 }
 
@@ -620,11 +627,7 @@ impl Commander {
                 let t = std::time::Instant::now();
                 let mut result = Ok(());
                 for cmd in out.cmds {
-                    let r = match &out.route {
-                        Route::Device(id) => core.clone().connect_command(id.clone(), cmd).await,
-                        Route::Jam(s) => core.clone().jam_command(s.clone(), cmd).await,
-                    };
-                    if let Err(e) = r {
+                    if let Err(e) = core.clone().connect_command(out.device.clone(), cmd).await {
                         result = Err(format!("{e:#}"));
                         break;
                     }
@@ -787,7 +790,14 @@ mod tests {
     const LOCAL_PLAYING: LocalPlay = LocalPlay { playing: true, has_track: true };
 
     fn jam(host: bool) -> JamInfo {
-        JamInfo { session_id: "s1".into(), host_name: "Sam".into(), host_device_name: "Kitchen".into(), is_host: host, ..Default::default() }
+        JamInfo {
+            session_id: "s1".into(),
+            host_name: "Sam".into(),
+            host_device_id: "pc".into(),
+            host_device_name: "Kitchen".into(),
+            is_host: host,
+            ..Default::default()
+        }
     }
 
     fn track(id: &str) -> Track {
@@ -852,7 +862,7 @@ mod tests {
         let mut r = Remote::new(None);
         r.on_state(state(1, Some("phone"), true), IDLE);
         let out = r.command(Action::PlayPause, 1_001_000).unwrap();
-        assert_eq!(out.route, Route::Device("phone".into()));
+        assert_eq!(out.device, "phone");
         assert_eq!(out.to, "Pixel 9");
         assert!(matches!(out.cmds[..], [RemoteCommand::Pause]));
         let s = r.state().unwrap();
@@ -962,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    fn jam_routes_commands_to_the_session() {
+    fn jam_routes_commands_to_the_host_device() {
         let mut r = Remote::new(None);
         r.on_state(state(1, Some("phone"), true), LOCAL_PLAYING);
         assert!(r.attach_jam().is_err(), "no Jam known yet");
@@ -972,9 +982,20 @@ mod tests {
         r.attach_jam().unwrap();
         assert_eq!(r.target(), Target::Jam("s1".into()));
         assert_eq!(r.label().as_deref(), Some("Jam · Sam on Kitchen"));
+        // Plain Connect commands to the host's device, not jam_command.
+        assert_eq!(r.control_device().as_deref(), Some("pc"));
         let out = r.command(Action::Queue(track("x")), 0).unwrap();
-        assert_eq!(out.route, Route::Jam("s1".into()));
-        assert!(r.command(Action::VolumeBy(5), 0).unwrap_err().contains("Jam"));
+        assert_eq!(out.device, "pc");
+        assert_eq!(out.to, "Jam · Sam on Kitchen");
+        let out = r.command(Action::VolumeBy(5), 0).unwrap();
+        assert_eq!(out.device, "pc");
+        assert!(matches!(out.cmds[..], [RemoteCommand::Volume { volume: 36_044 }]), "{:?}", out.cmds);
+        // No host device known: refused, no optimistic change.
+        r.set_jam(Some(JamInfo { host_device_id: String::new(), ..jam(false) }));
+        assert_eq!(r.control_device(), None);
+        assert!(r.command(Action::Next, 0).unwrap_err().contains("host's device is unknown"));
+        assert_eq!(r.current_track().unwrap().id, "cur", "refused: no optimistic next");
+        r.set_jam(Some(jam(false)));
         // The Jam ends: back to the device/local.
         let msg = r.set_jam(None).unwrap();
         assert!(msg.contains("Sam"), "{msg}");
@@ -995,9 +1016,12 @@ mod tests {
         assert_eq!(r.current_track().unwrap().id, "cur", "refused: no optimistic change");
         r.on_state(state(2, Some("pc"), true), IDLE);
         assert!(r.command(Action::Next, 0).is_ok());
+        // A Jam: the guard applies to the host's device.
         r.set_jam(Some(jam(false)));
         r.attach_jam().unwrap();
-        assert!(r.command(Action::Next, 0).is_err());
+        assert_eq!(r.command(Action::Next, 0).unwrap().device, "pc");
+        r.set_jam(Some(JamInfo { host_device_id: "phone".into(), ..jam(false) }));
+        assert!(r.command(Action::Next, 0).unwrap_err().contains(ONLY_ENV));
     }
 
     #[test]
