@@ -15,7 +15,7 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 ## Layout
 
 - `src/player/`: `mod.rs` API (`Player`, `PlayRequest`, `PlayerEvent`, `Status`), `engine.rs` thread (decode, gapless append, position, events), `decoder.rs` symphonia over `TrackStream`, `output.rs` buffer + cpal/null sink, `prefetch.rs`.
-- `src/queue.rs` pure queue model; `src/controller.rs` queue ↔ player ↔ service glue; `src/history.rs` history/played contexts/shuffle per context.
+- `src/queue.rs` pure queue model (entries with stable uids); `src/controller.rs` queue ↔ player ↔ service glue; `src/connect.rs` Spotify Connect receiver (requests → controller, published state); `src/history.rs` history/played contexts/shuffle per context.
 - `src/spotify.rs` service (cache-first snapshots, login); `src/covers.rs`; `src/models.rs` serde models converted from core records.
 - `src/tui/`: `mod.rs` startup + event loop, `app.rs` state/keys → actions/loading, `pages.rs` page items + selection/scroll/filter, `ui.rs` drawing, `images.rs` cover cache, `keys.rs` keymap + `[keys]`, `focus.rs` spatial pane moves, `term.rs` terminal/stderr/alsa.
 - `build.rs` embeds the git commit (`FASTUI_COMMIT`, `--version`, hidden `--build-commit`).
@@ -25,7 +25,7 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 
 - TUI in tmux: `tmux new-session -d -s fastui-test -x 160 -y 45 'FASTUI_NULL_SINK=1 FASTUI_DATA_DIR=… ./target/debug/fastui'`, `send-keys`, `capture-pane -p`. Covers are halfblocks there. Leave ~0.3 s between `Escape` and the next key (legacy input reads Esc+key as Alt+key).
 - Headless: `fastui play <uri> --null-sink` (no sound card needed), `fastui recent`. `FASTUI_DATA_DIR`/`FASTUI_CACHE_DIR` = separate account/test dirs; `FASTUI_STDERR_LOG=1` = logs on stderr.
-- Never start/stop playback on Rutger's other devices; no Connect here.
+- Never start/stop playback on Rutger's other devices. Connect tests: separate test account dir (own `keys/device_id`), remote side = `fastify-probe <dir> connect` / `cmd <fastui id> …` (fastify README "Spotify Connect"); commands only to fastui's own device id, and before making fastui active check `connect` that no other device is playing.
 - Updates: `CARGO_INSTALL_ROOT=/tmp/…` + `FASTUI_UPDATE_URL=<local bare repo with main>` + `FASTUI_CACHE_DIR`/`FASTUI_STATE_DIR`; setup: `XDG_CONFIG_HOME=/tmp/…` + `FASTUI_SETUP_NO_SYSTEMCTL=1`. Never into the real cargo root / user units on a test machine.
 
 ## Pitfalls

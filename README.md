@@ -5,7 +5,7 @@ locally through the Rust core of [Fastify](https://github.com/Rutger505/fastify)
 session, CDN fetch/decrypt, audio cache), cache-first, so the library shows up instantly and
 cached tracks start with no network.
 
-Status: TUI with local playback (no Spotify Connect yet).
+Status: TUI with local playback; Spotify Connect receiver (other devices can play on fastui).
 
 ## Install
 
@@ -128,6 +128,10 @@ normalisation_level = "normal"  # quiet (-5 dB), normal, loud (+3 dB)
 volume = 100                 # start volume 0..100
 covers = true                # covers in the TUI
 
+[connect]                    # Spotify Connect receiver (while the TUI runs)
+enabled = true
+name = "fastui"              # name in other devices' pickers
+
 [keys]                       # action = [keys]; replaces that action's defaults
 next = ["n", "<C-n>"]
 focus_left = ["<C-h>", "H"]
@@ -135,6 +139,31 @@ focus_left = ["<C-h>", "H"]
 
 Action names: `?` in the TUI lists them with their keys (also `Action` in `src/tui/keys.rs`).
 A key taken by an override is removed from the action that had it.
+
+## Spotify Connect
+
+While the TUI runs, fastui is a Connect device (type computer, `[connect] name`, default
+"fastui"): phones/PCs list it, transfer or start playback on it and control it (pause/resume,
+skip, previous, seek, shuffle/repeat, volume, queue edits). Playing in fastui itself makes it the
+account's active device (the other one stops); another device taking over pauses fastui; quitting
+unlists it. Controlling other devices from fastui isn't there yet.
+
+- `src/connect.rs`: request polling (`connect_next_request`, backoff 2 s doubling to 32 s),
+  `ConnectRequest` → controller calls, the published `LocalPlayer` (queue + player status).
+  Requests run on the event loop; the new state is set before the reply (the reply PUTs it).
+  Published on real changes (track, play state, queue, options, volume, seeks), not on position
+  ticks. Player commands are async: right after a request its intent (play state, position)
+  stands in for the player status until the player gets there (max 10 s).
+- Queue entries have stable uids (`queue::Uid`, published as 16 hex): SkipNext/SetQueue refer to
+  them (SkipNext falls back to the track uri).
+- Big contexts arrive with stub tracks (id only): shown as "…", playable, filled by `Metadata`
+  events; unavailable ones are dropped.
+- Contexts fastui knows (playlist/album/artist/Liked) become its own; others (radio, ...) play as
+  a track list and are published with their original uri. Connect plays aren't recorded in
+  Home's played contexts (Spotify's recently played has them).
+- Volume: Connect 0..65535 ↔ fastui 0..100; the value another device set is echoed back while
+  ours stays at that step, so its slider doesn't jump.
+- Not done: Jam queue metadata (who added what) isn't kept.
 
 ## Architecture
 
@@ -156,6 +185,7 @@ A key taken by an override is removed from the action that had it.
   (`i.scdn.co`, 640 px for now playing, 64/160 px for rows, disk cache of 256 MB).
 - **Controller** (`src/controller.rs`): queue ↔ player ↔ service glue used by the TUI and
   `fastui play`.
+- **Connect** (`src/connect.rs`): Spotify Connect receiver on top of the controller (above).
 - **TUI** (`src/tui/`): ratatui + crossterm event stream on tokio; redraws on events, 4 fps
   only while playing, idle otherwise. Covers download/decode/encode off the UI thread and are
   cached encoded per size; only visible rows are drawn.

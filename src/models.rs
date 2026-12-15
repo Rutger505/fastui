@@ -30,6 +30,16 @@ impl Track {
     pub fn uri(&self) -> String {
         format!("spotify:track:{}", self.id)
     }
+
+    /// Id only, metadata still coming (a big Spotify Connect load sends stubs first).
+    pub fn is_stub(&self) -> bool {
+        self.title.is_empty()
+    }
+
+    /// Title, "…" for a stub.
+    pub fn display_title(&self) -> &str {
+        if self.is_stub() { "…" } else { &self.title }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

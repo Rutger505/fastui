@@ -390,7 +390,7 @@ fn draw_track_row(f: &mut Frame, img: &mut Images, row: Rect, t: &Track, flags: 
         avail = avail.saturating_sub(2);
     }
     let heart = if liked { 2 } else { 0 };
-    let end = put(buf, x, y, &t.title, avail.saturating_sub(heart), title_style);
+    let end = put(buf, x, y, t.display_title(), avail.saturating_sub(heart), title_style);
     if liked {
         put(buf, end + 1, y, "♥", 1, Style::default().fg(ACCENT));
     }
@@ -432,7 +432,7 @@ fn draw_now_playing(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
     let buf = f.buffer_mut();
     let w = text.width.saturating_sub(1);
     let mut y = text.y;
-    put(buf, text.x, y, &t.title, w, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    put(buf, text.x, y, t.display_title(), w, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
     y += 1;
     put(buf, text.x, y, &t.artists, w, Style::default());
     y += 1;
@@ -499,7 +499,7 @@ fn draw_bar(f: &mut Frame, app: &App, img: &mut Images, area: Rect) {
     let buf = f.buffer_mut();
     let y = inner.y;
     let liked = app.liked.contains(&t.id);
-    let end = put(buf, tx, y, &t.title, w.saturating_sub(2), Style::default().add_modifier(Modifier::BOLD));
+    let end = put(buf, tx, y, t.display_title(), w.saturating_sub(2), Style::default().add_modifier(Modifier::BOLD));
     if liked {
         put(buf, end + 1, y, "♥", 1, Style::default().fg(ACCENT));
     }
