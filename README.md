@@ -83,7 +83,8 @@ tracks and contexts) go to one target:
   device and fall back to local when nothing is active. The bar, now playing view and Queue tab
   then show that device's state (position extrapolated between cluster updates, titles/covers
   from the core's track metadata). Commands are optimistic (undone when they fail) and sent in
-  order by one worker. Volume moves the device's own volume. No transfers: only the active
+  order by one worker. Volume moves the device's own volume. `P` on a context starts on a random
+  track when the device shuffles and keeps its shuffle state (sent with the play). No transfers: only the active
   device can be picked.
 - **A Jam** (guest, control mode: the host's speaker plays): `J` + invite link
   (open.spotify.com/spotify.link/`spotify:socialsession:`), or the account's current Jam in the

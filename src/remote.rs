@@ -70,7 +70,8 @@ pub enum Action {
     /// Index into [`Remote::queue`]'s upcoming list.
     SkipTo(usize),
     Remove(usize),
-    Play { context_uri: Option<String>, tracks: Vec<Track>, start: usize },
+    /// `start: None` = the whole context: first track, or a random one when the device shuffles.
+    Play { context_uri: Option<String>, tracks: Vec<Track>, start: Option<usize> },
 }
 
 /// Local playback, for the auto-attach decision.
@@ -500,7 +501,11 @@ impl Remote {
                 (vec![cmd], format!("remove upcoming track {i}"))
             }
             Action::Play { context_uri, tracks, start } => {
-                let start = start.min(tracks.len().saturating_sub(1));
+                let shuffling = s.as_ref().is_some_and(|s| s.shuffle);
+                let start = play_start(start, shuffling, tracks.len());
+                // Keep the shuffle the bar shows: receivers fall back to their own default
+                // (fastui: shuffle per context) when the play carries none.
+                let shuffle = s.as_ref().map(|s| s.shuffle);
                 let first = tracks.get(start).ok_or("nothing to play")?.clone();
                 // A context plays in the device's own order (index for skip_to); a plain list
                 // goes over as one page from the start track.
@@ -519,7 +524,7 @@ impl Remote {
                 }
                 let label = format!("play {}{}", first.title, context_uri.as_deref().map(|c| format!(" in {c}")).unwrap_or_default());
                 meta_add.extend(tracks.iter().skip(start).take(META_AHEAD + 1).cloned());
-                (vec![RemoteCommand::Play { context_uri, track_ids: ids, start_index: index as u32, position_ms: 0, shuffle: None }], label)
+                (vec![RemoteCommand::Play { context_uri, track_ids: ids, start_index: index as u32, position_ms: 0, shuffle }], label)
             }
         };
         for t in meta_add {
@@ -544,6 +549,19 @@ pub enum RemoteMsg {
 
 /// Delivers a message to the TUI; false once it's gone.
 pub type Sink = Arc<dyn Fn(RemoteMsg) -> bool + Send + Sync>;
+
+/// Start index for a remote play: the picked track, else (whole context) a random one when the
+/// device shuffles, like local playback (`queue.rs`), so `P` doesn't always open on track 1.
+fn play_start(start: Option<usize>, shuffling: bool, n: usize) -> usize {
+    let last = n.saturating_sub(1);
+    let start = match start {
+        Some(i) => i.min(last),
+        None if shuffling && n > 1 => rand::random_range(0..n),
+        None => 0,
+    };
+    debug!("remote play: start at track {} of {n} (shuffle {shuffling})", start + 1);
+    start
+}
 
 fn backoff(failures: u32) -> Duration {
     Duration::from_secs(2u64 << failures.min(4))
@@ -954,21 +972,33 @@ mod tests {
         let mut r = Remote::new(None);
         r.on_state(state(1, Some("phone"), true), IDLE);
         let tracks: Vec<Track> = (0..5).map(|i| track(&format!("t{i}"))).collect();
-        let out = r.command(Action::Play { context_uri: Some("spotify:album:x".into()), tracks: tracks.clone(), start: 3 }, 0).unwrap();
+        let out = r.command(Action::Play { context_uri: Some("spotify:album:x".into()), tracks: tracks.clone(), start: Some(3) }, 0).unwrap();
         match &out.cmds[..] {
-            [RemoteCommand::Play { context_uri, track_ids, start_index, .. }] => {
+            [RemoteCommand::Play { context_uri, track_ids, start_index, shuffle, .. }] => {
                 assert_eq!(context_uri.as_deref(), Some("spotify:album:x"));
+                assert_eq!(*shuffle, Some(false), "the play keeps the device's shuffle");
                 assert_eq!(track_ids.len(), 5);
                 assert_eq!(*start_index, 3);
             }
             c => panic!("{c:?}"),
         }
         assert_eq!(r.current_track().unwrap().title, "T t3");
-        let out = r.command(Action::Play { context_uri: None, tracks, start: 3 }, 0).unwrap();
+        let out = r.command(Action::Play { context_uri: None, tracks, start: Some(3) }, 0).unwrap();
         match &out.cmds[..] {
             [RemoteCommand::Play { context_uri: None, track_ids, start_index: 0, .. }] => assert_eq!(track_ids, &["t3", "t4"]),
             c => panic!("{c:?}"),
         }
+    }
+
+    #[test]
+    fn play_start_is_random_only_for_a_whole_shuffled_context() {
+        assert_eq!(play_start(Some(3), true, 5), 3);
+        assert_eq!(play_start(Some(9), false, 5), 4);
+        assert_eq!(play_start(None, false, 5), 0);
+        assert_eq!(play_start(None, true, 1), 0);
+        assert_eq!(play_start(None, true, 0), 0);
+        let starts: HashSet<usize> = (0..200).map(|_| play_start(None, true, 5)).collect();
+        assert!(starts.len() > 1 && starts.iter().all(|&i| i < 5), "{starts:?}");
     }
 
     #[test]

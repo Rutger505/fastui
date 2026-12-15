@@ -1197,7 +1197,7 @@ impl App {
             Control::Queue(t) => A::Queue(t),
             Control::Play { info, tracks, start } => {
                 let user = self.sp.cached_username();
-                A::Play { context_uri: info.and_then(|i| i.context.uri(user.as_deref())), tracks, start: start.unwrap_or(0) }
+                A::Play { context_uri: info.and_then(|i| i.context.uri(user.as_deref())), tracks, start }
             }
             Control::PlayItem(TrackRole::Current) => A::SeekBy(i64::MIN / 2),
             Control::PlayItem(TrackRole::RemoteNext(i)) => A::SkipTo(i),
