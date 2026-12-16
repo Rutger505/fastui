@@ -31,7 +31,7 @@ const PLACEHOLDER: Color = Color::Rgb(40, 40, 48);
 const LIKED_BG: Color = Color::Rgb(80, 56, 170);
 const ERROR: Color = Color::Rgb(240, 90, 90);
 /// Remote control indicator (keys control another device / a Jam).
-const REMOTE: Color = Color::Rgb(250, 200, 70);
+const REMOTE: Color = Color::Rgb(170, 150, 255);
 const SIDEBAR_W: u16 = 30;
 const BAR_H: u16 = 6;
 
