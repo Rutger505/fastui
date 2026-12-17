@@ -207,7 +207,7 @@ mod tests {
         std::fs::write(&path, v.to_string()).unwrap();
         assert!(load(&path).is_none(), "other version");
         v["version"] = VERSION.into();
-        v["queue"]["order"] = serde_json::json!([0, 0, 0]);
+        v["queue"]["pos"] = 99.into();
         std::fs::write(&path, v.to_string()).unwrap();
         assert!(load(&path).is_none(), "inconsistent");
         save(&path, &Queue::new(), 0).unwrap();
@@ -241,5 +241,39 @@ mod tests {
         assert_eq!(s.due(false, &PlayState::Paused, 30_000, t0), None);
         s.write(Persist::Clear, &PlayState::Stopped, 0, t0, "test");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn queue_file_from_before_the_history_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let track = |id: &str| serde_json::to_value(t(id)).unwrap();
+        let old = serde_json::json!({
+            "version": 1,
+            "position_ms": 42_000,
+            "saved_at_ms": 1,
+            "queue": {
+                "context": ContextInfo::liked(),
+                "tracks": [track("a"), track("b"), track("c")],
+                "uids": [1, 2, 3],
+                "autoplay_from": 3,
+                "order": [0, 1, 2],
+                "pos": 0,
+                "user": [{ "uid": 5, "track": track("q2") }],
+                "playing_queued": { "uid": 4, "track": track("q1") },
+                "shuffle": false,
+                "repeat": "Off",
+                "autoplay_exhausted": null,
+                "last_uid": 5
+            }
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let s = load(&path).expect("migrated");
+        assert_eq!(s.position_ms, 42_000);
+        let ids = |items: Vec<crate::queue::Item>| items.iter().map(|i| i.track.id.clone()).collect::<Vec<_>>();
+        assert_eq!(s.queue.current().unwrap().id, "q1");
+        assert_eq!(ids(s.queue.played_items(10)), ["a"]);
+        assert_eq!(ids(s.queue.upcoming_items(10)), ["q2", "b", "c"]);
+        assert_eq!(s.queue.current_item().unwrap().uid, 4);
     }
 }

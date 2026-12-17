@@ -15,4 +15,4 @@ pub mod tui;
 pub mod update;
 
 /// Shared with the Android app; changes go to the core.
-pub use fastify_core::playback::{history, queue, store};
+pub use fastify_core::playback::{history, queue, rules, store};

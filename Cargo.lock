@@ -1041,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "fastify-core"
 version = "0.1.0"
-source = "git+https://github.com/Rutger505/fastify.git?rev=0d000f0f6aecf2ee959a62dc699be863f0669dfa#0d000f0f6aecf2ee959a62dc699be863f0669dfa"
+source = "git+https://github.com/Rutger505/fastify.git?rev=5279a76b259770617dce3db090d9efdaa39245bc#5279a76b259770617dce3db090d9efdaa39245bc"
 dependencies = [
  "android_logger",
  "base64 0.23.1",
@@ -1594,7 +1594,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -1966,7 +1966,7 @@ dependencies = [
 [[package]]
 name = "librespot-core"
 version = "0.8.0"
-source = "git+https://github.com/Rutger505/fastify.git?rev=0d000f0f6aecf2ee959a62dc699be863f0669dfa#0d000f0f6aecf2ee959a62dc699be863f0669dfa"
+source = "git+https://github.com/Rutger505/fastify.git?rev=5279a76b259770617dce3db090d9efdaa39245bc#5279a76b259770617dce3db090d9efdaa39245bc"
 dependencies = [
  "aes",
  "base64 0.22.1",

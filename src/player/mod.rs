@@ -26,6 +26,7 @@ pub use output::SinkKind;
 pub use prefetch::Prefetcher;
 
 use crate::config::NormalisationLevel;
+use crate::rules::PlaybackErrorKind;
 
 /// What to play. `source` says who asked (UI key, autoplay, end of track): logged at INFO.
 #[derive(Debug, Clone)]
@@ -59,7 +60,7 @@ pub enum PlayerEvent {
     EndOfTrack { track_id: String, next: Option<String> },
     Stopped,
     /// The track can't play (unplayable, network, decode). Playback stopped.
-    Error { track_id: String, message: String },
+    Error { track_id: String, message: String, kind: PlaybackErrorKind },
 }
 
 pub const TICK_MS: u64 = 500;

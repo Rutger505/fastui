@@ -493,7 +493,10 @@ mod tests {
         q.advance(Advance::User);
         let lp2 = local_player(&inputs(&q, &status("c", PlayState::Playing, 0)));
         assert_eq!(lp2.track.unwrap().uid, c_uid);
-        assert_eq!(ids(&lp2.prev_tracks), ["a", "b"]);
+        // The played queued track stays in the history, published as provider "queue".
+        assert_eq!(ids(&lp2.prev_tracks), ["a", "b", "x"]);
+        assert_eq!(lp2.prev_tracks[2].provider, "queue");
+        assert_eq!(lp2.prev_tracks[2].uid, lp.next_tracks[0].uid);
     }
 
     #[test]
