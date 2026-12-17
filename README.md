@@ -218,7 +218,7 @@ unlists it. Controlling other devices: "Remote control" above.
   stream blocks on the network), position from what the output actually consumed, gapless
   preload of the next track, volume normalisation from the Spotify header (track or album gain +
   level, clamped to the peak), prefetch of the next 3 tracks into the audio cache.
-- **Queue** (`src/queue.rs`): context + play order, hand-queued tracks before the context
+- **Queue** (fastify-core's `playback/queue.rs`): context + play order, hand-queued tracks before the context
   continues, shuffle (remembered per context), repeat off/context/track, autoplay appended when
   one context track is left.
 - **Service** (`src/spotify.rs`): cache-first library (JSON snapshots, refreshed in the
