@@ -1,46 +1,10 @@
-//! fastui's own serialisable models (snapshots, history), converted from the core's records.
+//! Serialisable models: the core's, and fastui's own (snapshots) converted from core records.
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArtistRef {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Track {
-    /// Base62 id.
-    pub id: String,
-    pub title: String,
-    /// Display string, "A, B".
-    pub artists: String,
-    pub album: String,
-    #[serde(default)]
-    pub album_id: Option<String>,
-    /// `https://i.scdn.co/image/<hex>`, 640 px when Spotify has it (see `covers`).
-    #[serde(default)]
-    pub image_url: Option<String>,
-    pub duration_ms: u64,
-    #[serde(default)]
-    pub artist_refs: Vec<ArtistRef>,
-}
-
-impl Track {
-    pub fn uri(&self) -> String {
-        format!("spotify:track:{}", self.id)
-    }
-
-    /// Id only, metadata still coming (a big Spotify Connect load sends stubs first).
-    pub fn is_stub(&self) -> bool {
-        self.title.is_empty()
-    }
-
-    /// Title, "…" for a stub.
-    pub fn display_title(&self) -> &str {
-        if self.is_stub() { "…" } else { &self.title }
-    }
-}
+pub use fastify_core::playback::history::RecentContext as PlayedContext;
+pub use fastify_core::playback::model::{ContextInfo, ContextRef};
+pub use fastify_core::{ArtistRef, TrackInfo as Track};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Playlist {
@@ -108,65 +72,6 @@ pub struct SearchResults {
     pub artists: Vec<Artist>,
 }
 
-/// Something playable as a whole: the queue's context and a "recently played" entry.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "lowercase")]
-pub enum ContextRef {
-    Playlist(String),
-    Album(String),
-    Artist(String),
-    /// Liked Songs.
-    Liked,
-    /// Search results or a hand-picked list: no Spotify context uri, autoplay seeds on the last track.
-    Search(String),
-}
-
-impl ContextRef {
-    /// Spotify context uri (autoplay seed, album-gain decision). `username` for Liked Songs.
-    pub fn uri(&self, username: Option<&str>) -> Option<String> {
-        match self {
-            Self::Playlist(id) => Some(format!("spotify:playlist:{id}")),
-            Self::Album(id) => Some(format!("spotify:album:{id}")),
-            Self::Artist(id) => Some(format!("spotify:artist:{id}")),
-            Self::Liked => username.map(|u| format!("spotify:user:{u}:collection")),
-            Self::Search(_) => None,
-        }
-    }
-
-    /// Stable key, like Fastify's `Collection.cacheKey` (`playlist_<id>`, `liked_liked`).
-    pub fn key(&self) -> String {
-        match self {
-            Self::Playlist(id) => format!("playlist_{id}"),
-            Self::Album(id) => format!("album_{id}"),
-            Self::Artist(id) => format!("artist_{id}"),
-            Self::Liked => "liked_liked".into(),
-            Self::Search(q) => format!("search_{q}"),
-        }
-    }
-
-    /// Recorded in played contexts (Home's recently played)? Search results aren't.
-    pub fn is_recordable(&self) -> bool {
-        !matches!(self, Self::Search(_))
-    }
-}
-
-/// Header of a recently played context, enough to render a row.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextInfo {
-    pub context: ContextRef,
-    pub title: String,
-    pub subtitle: String,
-    #[serde(default)]
-    pub image_url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlayedContext {
-    pub info: ContextInfo,
-    /// Unix ms.
-    pub played_at: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LyricLine {
     pub start_ms: u64,
@@ -183,25 +88,6 @@ pub struct Lyrics {
 }
 
 // --- conversions from the core ---
-
-fn refs(r: Vec<fastify_core::ArtistRef>) -> Vec<ArtistRef> {
-    r.into_iter().map(|a| ArtistRef { id: a.id, name: a.name }).collect()
-}
-
-impl From<fastify_core::TrackInfo> for Track {
-    fn from(t: fastify_core::TrackInfo) -> Self {
-        Self {
-            id: t.id,
-            title: t.title,
-            artists: t.artists,
-            album: t.album,
-            album_id: t.album_id,
-            image_url: t.image_url,
-            duration_ms: t.duration_ms,
-            artist_refs: refs(t.artist_refs),
-        }
-    }
-}
 
 impl From<fastify_core::PlaylistInfo> for Playlist {
     fn from(p: fastify_core::PlaylistInfo) -> Self {
@@ -224,7 +110,7 @@ impl From<fastify_core::AlbumInfo> for Album {
             name: a.name,
             artists: a.artists,
             image_url: a.image_url,
-            artist_refs: refs(a.artist_refs),
+            artist_refs: a.artist_refs,
             year: a.year,
             album_type: a.album_type,
         }
@@ -282,11 +168,5 @@ impl Artist {
             subtitle: "Artist".into(),
             image_url: self.image_url.clone(),
         }
-    }
-}
-
-impl ContextInfo {
-    pub fn liked() -> Self {
-        Self { context: ContextRef::Liked, title: "Liked Songs".into(), subtitle: "Collection · Your favourite songs".into(), image_url: None }
     }
 }

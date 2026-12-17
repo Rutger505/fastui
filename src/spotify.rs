@@ -191,7 +191,7 @@ impl Spotify {
 
     pub async fn liked(&self) -> Result<Vec<Track>> {
         let t = Instant::now();
-        let list: Vec<Track> = self.core.clone().liked_tracks().await.context("liked songs")?.into_iter().map(Track::from).collect();
+        let list: Vec<Track> = self.core.clone().liked_tracks().await.context("liked songs")?;
         debug!("liked: {} tracks in {} ms", list.len(), t.elapsed().as_millis());
         self.snaps.put("liked", list.clone());
         Ok(list)
@@ -278,10 +278,7 @@ impl Spotify {
             .clone()
             .playlist_tracks(id.to_string())
             .await
-            .with_context(|| format!("playlist {id}"))?
-            .into_iter()
-            .map(Track::from)
-            .collect();
+            .with_context(|| format!("playlist {id}"))?;
         debug!("playlist {id}: {} tracks in {} ms", list.len(), t.elapsed().as_millis());
         self.snaps.put(&format!("playlist_{id}"), list.clone());
         Ok(list)
@@ -293,7 +290,7 @@ impl Spotify {
 
     pub async fn album(&self, id: &str) -> Result<AlbumPage> {
         let p = self.core.clone().album(id.to_string()).await.with_context(|| format!("album {id}"))?;
-        let page = AlbumPage { album: p.album.into(), tracks: p.tracks.into_iter().map(Track::from).collect() };
+        let page = AlbumPage { album: p.album.into(), tracks: p.tracks };
         self.snaps.put(&format!("album_{id}"), page.clone());
         Ok(page)
     }
@@ -309,7 +306,7 @@ impl Spotify {
             biography: p.biography,
             monthly_listeners: p.monthly_listeners,
             followed: p.followed,
-            top_tracks: p.top_tracks.into_iter().map(Track::from).collect(),
+            top_tracks: p.top_tracks,
             albums: p.albums.into_iter().map(Album::from).collect(),
             related: p.related.into_iter().map(Artist::from).collect(),
         };
@@ -351,7 +348,7 @@ impl Spotify {
         let mut out = SearchResults::default();
         let tracks_err = match tracks {
             Ok(t) => {
-                out.tracks = t.into_iter().map(Track::from).collect();
+                out.tracks = t;
                 None
             }
             Err(e) => Some(e),
@@ -419,16 +416,13 @@ impl Spotify {
             .clone()
             .autoplay(req.seed.clone(), req.recent_track_ids.clone())
             .await
-            .with_context(|| format!("autoplay after {}", req.seed))?
-            .into_iter()
-            .map(Track::from)
-            .collect();
+            .with_context(|| format!("autoplay after {}", req.seed))?;
         info!("autoplay {}: +{} tracks in {} ms", req.seed, list.len(), t.elapsed().as_millis());
         Ok(list)
     }
 
     /// Track metadata by id, in order.
     pub async fn tracks(&self, ids: Vec<String>) -> Result<Vec<Track>> {
-        Ok(self.core.clone().tracks(ids).await.context("track metadata")?.into_iter().map(Track::from).collect())
+        self.core.clone().tracks(ids).await.context("track metadata")
     }
 }

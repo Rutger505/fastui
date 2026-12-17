@@ -225,7 +225,7 @@ impl Controller {
         let shuffle = context.as_ref().is_some_and(|c| self.shuffle.get(&c.context.key()));
         if let Some(c) = &context {
             info!("play context {} ({} tracks) from {start:?} ({source})", c.context.key(), tracks.len());
-            self.spotify.played.record(c);
+            self.spotify.played.record_now(c);
         }
         self.autoplay_in_flight = None;
         self.queue.set_context(context, tracks, start, shuffle);
@@ -367,7 +367,7 @@ impl Controller {
         if t.is_stub() {
             debug!("history: {} not recorded, metadata still missing", t.id);
         } else {
-            self.spotify.history.record(t);
+            self.spotify.history.record(t.clone());
         }
     }
 
