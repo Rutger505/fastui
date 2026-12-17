@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(ctl.queue.current().unwrap().id, "t2");
         assert!(ctl.is_stopped());
         assert_eq!(ctl.resume_position(&app.status, 0), 83_000);
-        assert!(app.sp.history.recent().is_empty(), "restore isn't a new play");
+        assert!(app.sp.history.items().is_empty(), "restore isn't a new play");
         app.save_queue(true);
         let saved = resume::load(&path).unwrap();
         assert_eq!((saved.queue.current().unwrap().id.as_str(), saved.position_ms), ("t2", 83_000));

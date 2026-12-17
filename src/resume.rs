@@ -103,7 +103,7 @@ pub fn load(path: &Path) -> Option<SavedQueue> {
 
 pub fn save(path: &Path, queue: &Queue, position_ms: u64) -> Result<()> {
     let saved = SavedRef { version: VERSION, queue, position_ms, saved_at_ms: now_ms() };
-    crate::store::write_json(path, &saved)
+    crate::store::write_json(path, &saved).context("saving the queue")
 }
 
 /// Remove the file; true when there was one.

@@ -421,7 +421,7 @@ impl App {
 
     fn on_connect_request(&mut self, req: fastify_core::IncomingRequest) {
         let load_context = match &req.command {
-            fastify_core::ConnectRequest::Load { context_uri: Some(uri), .. } => connect::context_ref(uri).map(|c| self.context_info(c)),
+            fastify_core::ConnectRequest::Load { context_uri: Some(uri), .. } => ContextRef::from_uri(uri).map(|c| self.context_info(c)),
             _ => None,
         };
         let is_load = matches!(req.command, fastify_core::ConnectRequest::Load { .. });

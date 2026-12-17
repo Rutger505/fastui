@@ -15,7 +15,8 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 ## Layout
 
 - `src/player/`: `mod.rs` API (`Player`, `PlayRequest`, `PlayerEvent`, `Status`), `engine.rs` thread (decode, gapless append, position, events), `decoder.rs` symphonia over `TrackStream`, `output.rs` buffer + cpal/null sink, `prefetch.rs`.
-- `src/queue.rs` pure queue model (entries with stable uids); `src/controller.rs` queue ↔ player ↔ service glue; `src/connect.rs` Spotify Connect receiver (requests → controller, published state); `src/history.rs` history/played contexts/shuffle per context; `src/resume.rs` last queue (`queue.json`) restored paused on startup.
+- Queue model, history/played contexts/shuffle per context, JSON store, Connect receiver rules: the core's `playback` module (`crate::queue`, `crate::history`, `crate::store` re-export it), shared with the Android app. Behaviour changes go there.
+- `src/controller.rs` queue ↔ player ↔ service glue; `src/connect.rs` runs Connect requests on the controller, builds the published state; `src/resume.rs` last queue (`queue.json`) restored paused on startup.
 - `src/remote.rs` remote control: pure cluster/Jam state, control target, transfers, optimistic commands (unit tests) + long-poll/command glue; `App::control` routes every playback key through it.
 - `src/spotify.rs` service (cache-first snapshots, login); `src/covers.rs`; `src/models.rs` serde models converted from core records.
 - `src/tui/`: `mod.rs` startup + event loop, `app.rs` state/keys → actions/loading, `pages.rs` page items + selection/scroll/filter, `ui.rs` drawing, `images.rs` cover cache, `keys.rs` keymap + `[keys]`, `focus.rs` spatial pane moves, `term.rs` terminal/stderr/alsa.
@@ -35,7 +36,7 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 - `vergen` pinned to 9.0.6 in `Cargo.lock` (9.1 breaks librespot build.rs). Don't `cargo update` it; install with `--locked`.
 - `FastifyCore::open_track` blocks via `block_on` on the core's runtime: never call it on a tokio worker (panics). The engine calls it on its own loader threads.
 - The core logs through the `log` crate: bridged by tracing-subscriber's `tracing-log`; Linux has no core log sink otherwise.
-- Core records (`TrackInfo`, ...) aren't serde: convert to `models.rs` types for snapshots.
+- Core records other than `TrackInfo`/`ArtistRef` aren't serde: convert to `models.rs` types for snapshots.
 - Cover ids: the core hands out the 640 px file id; other sizes of the same picture = same hash, different 16-hex prefix (`covers::SIZES`). Unknown prefixes (uploaded playlist covers, mosaics) only in their own size.
 - fastify-core `KeyStore::put` uses one tmp file per track: two concurrent first opens of the same uncached track (preload + prefetch) race, one gets ENOENT. Controller never prefetches the preloaded track; the loader retries an `Other` error once. Proper fix belongs in the core.
 - cpal 0.17 ALSA reports POLLERR (device gone/suspended) as `BackendSpecific` and keeps polling: thousands of errors/s. `output.rs` rebuilds on any non-underrun error, logs only the first, backs off.
