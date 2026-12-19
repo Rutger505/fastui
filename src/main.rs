@@ -338,7 +338,7 @@ async fn play(sp: Arc<Spotify>, paths: &Paths, opts: PlayerOptions, uris: &[Stri
             }
             PlayerEvent::Paused { track_id, position_ms } => println!("paused {track_id} at {position_ms} ms"),
             PlayerEvent::Stopped => {}
-            PlayerEvent::Error { track_id, message } => println!("error {track_id}: {message}"),
+            PlayerEvent::Error { track_id, message, .. } => println!("error {track_id}: {message}"),
         }
     }
     player.shutdown();

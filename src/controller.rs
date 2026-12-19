@@ -16,6 +16,7 @@ use crate::history::ShuffleStore;
 use crate::models::{ContextInfo, Track};
 use crate::player::{PlayRequest, PlayState, Player, PlayerEvent, Prefetcher, Status};
 use crate::queue::{Advance, Queue, Repeat, Upcoming};
+use crate::rules::{ErrorAction, playback_error};
 use crate::resume::Persist;
 use crate::spotify::Spotify;
 
@@ -49,16 +50,16 @@ pub struct Controller {
     /// Playback was stopped on purpose (queue ended, too many errors): the player being stopped
     /// isn't a track change in flight.
     stopped: bool,
-    /// Consecutive track failures; stop skipping after [`MAX_ERRORS_IN_ROW`] (network down).
-    errors_in_row: u32,
+    /// Transient track failures in a row (the core's `playback_error` stops at its maximum).
+    transient_errors: u32,
+    /// Stopped by `playback_error`: the network is likely down, not the user's choice.
+    stopped_by_errors: bool,
     start: Option<Start>,
     /// A paused start of the current track failed at this position: play retries it there.
     failed_start_ms: Option<u64>,
     /// Queue or current track changed since the last [`Self::take_dirty`] (resume saves).
     dirty: bool,
 }
-
-const MAX_ERRORS_IN_ROW: u32 = 3;
 
 impl Controller {
     pub fn new(
@@ -81,7 +82,8 @@ impl Controller {
             autoplay_in_flight: None,
             queue_ended: false,
             stopped: false,
-            errors_in_row: 0,
+            transient_errors: 0,
+            stopped_by_errors: false,
             start: None,
             failed_start_ms: None,
             dirty: false,
@@ -133,7 +135,7 @@ impl Controller {
             return Persist::Save(&self.queue);
         }
         if self.stopped {
-            if self.errors_in_row >= MAX_ERRORS_IN_ROW {
+            if self.stopped_by_errors {
                 return Persist::Keep("stopped after errors");
             }
             return Persist::Clear;
@@ -270,16 +272,12 @@ impl Controller {
         }
     }
 
-    /// Play hand-queued track `index` now; the ones before it are dropped (like Spotify).
+    /// Play hand-queued track `index` now; everything before it goes into the history.
     pub fn play_queued(&mut self, index: usize, source: &'static str) {
-        if index >= self.queue.user_queue().count() {
-            return;
+        if self.queue.skip_to_queued(index).is_some() {
+            info!("play queued track {index} ({source})");
+            self.start_current(source);
         }
-        for _ in 0..index {
-            self.queue.remove_queued(0);
-        }
-        info!("play queued track {index} ({source})");
-        self.next(source);
     }
 
     pub fn remove_queued(&mut self, index: usize) {
@@ -351,6 +349,7 @@ impl Controller {
         };
         self.queue_ended = false;
         self.stopped = false;
+        self.stopped_by_errors = false;
         self.failed_start_ms = None;
         self.start = Some(Start { track_id: t.id.clone(), ms: start_ms, paused });
         let mut req = self.request_for(&t, source, self.queue.album_gain());
@@ -475,31 +474,156 @@ impl Controller {
                 }
             },
             PlayerEvent::Playing { track_id, .. } => {
-                self.errors_in_row = 0;
+                if self.transient_errors > 0 {
+                    debug!("{track_id} plays: transient error count reset");
+                    self.transient_errors = 0;
+                }
                 if let Some(s) = self.start.as_mut().filter(|s| &s.track_id == track_id) {
                     s.paused = false;
                 }
             }
-            PlayerEvent::Error { track_id, message } => {
-                self.errors_in_row += 1;
+            PlayerEvent::Error { track_id, message, kind } => {
                 let current = self.queue.current().is_some_and(|t| &t.id == track_id);
                 let paused_start = self.start.as_ref().filter(|s| s.paused && &s.track_id == track_id).map(|s| s.ms);
-                if let (true, Some(ms)) = (current, paused_start) {
+                if !current {
+                    debug!("{track_id} failed ({message}) but the queue moved on: ignored");
+                } else if let Some(ms) = paused_start {
                     // Skipping on would start the next track playing: no surprise audio.
                     warn!("{track_id} failed while starting paused ({message}); staying on it, stopped (play retries at {ms} ms)");
                     self.stopped = true;
                     self.failed_start_ms = Some(ms);
                     self.dirty = true;
-                } else if self.errors_in_row >= MAX_ERRORS_IN_ROW {
-                    warn!("{track_id} failed ({message}); {} failures in a row, stopping", self.errors_in_row);
-                    self.stopped = true;
-                    self.dirty = true;
-                } else if self.queue.current().is_some_and(|t| &t.id == track_id) {
-                    warn!("{track_id} failed ({message}), skipping to the next track");
-                    self.next("skip after error");
+                } else {
+                    let decision = playback_error(*kind, self.transient_errors);
+                    self.transient_errors = decision.transient_in_row;
+                    match decision.action {
+                        ErrorAction::Skip => {
+                            warn!("{track_id} failed ({kind:?}: {message}), skipping to the next track");
+                            self.next("skip after error");
+                        }
+                        ErrorAction::Stop => {
+                            warn!("{track_id} failed ({kind:?}: {message}); {} transient failures in a row, stopping", self.transient_errors);
+                            self.stopped = true;
+                            self.stopped_by_errors = true;
+                            self.dirty = true;
+                        }
+                    }
                 }
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Paths;
+    use crate::player::{PlayerOptions, SinkKind};
+    use crate::rules::PlaybackErrorKind;
+
+    fn t(id: &str) -> Track {
+        Track { id: id.into(), title: id.into(), artists: "A".into(), album: "B".into(), album_id: None, image_url: None, duration_ms: 200_000, artist_refs: vec![] }
+    }
+
+    fn controller(dir: &std::path::Path) -> Controller {
+        let paths = Paths { config_dir: dir.join("config"), data_dir: dir.join("data"), cache_dir: dir.join("cache"), state_dir: dir.join("state") };
+        paths.create_all().unwrap();
+        let sp = Arc::new(Spotify::new(crate::spotify::open_core(&paths, 64).unwrap(), &paths).unwrap());
+        let opts = PlayerOptions { sink: SinkKind::Null, normalisation: None, volume: 50 };
+        let (player, events) = Player::start(sp.core().clone(), opts).unwrap();
+        let mut ctl = Controller::new(sp, player, events, ShuffleStore::load(dir.join("data/shuffle.json")));
+        // Repeat keeps autoplay (network) out of these tests.
+        ctl.set_repeat(Repeat::Context);
+        ctl
+    }
+
+    fn play(ctl: &mut Controller, ids: &[&str]) {
+        ctl.play_context(Some(ContextInfo::liked()), ids.iter().map(|i| t(i)).collect(), Some(0), "test");
+    }
+
+    fn current(ctl: &Controller) -> String {
+        ctl.queue.current().unwrap().id.clone()
+    }
+
+    fn fail(ctl: &mut Controller, kind: PlaybackErrorKind) {
+        let ev = PlayerEvent::Error { track_id: current(ctl), message: "test".into(), kind };
+        ctl.on_event(&ev);
+    }
+
+    #[tokio::test]
+    async fn play_queued_puts_the_skipped_tracks_in_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctl = controller(dir.path());
+        play(&mut ctl, &["a", "b"]);
+        for id in ["x", "y", "z"] {
+            ctl.add_to_queue(t(id));
+        }
+        ctl.play_queued(1, "test");
+        assert_eq!(current(&ctl), "y");
+        assert_eq!(ctl.queue.user_queue().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["z"]);
+        assert_eq!(ctl.queue.played_items(10).iter().map(|i| i.track.id.as_str()).collect::<Vec<_>>(), ["a", "x"]);
+        ctl.previous("test");
+        assert_eq!(current(&ctl), "x");
+        ctl.play_queued(5, "test");
+        assert_eq!(current(&ctl), "x", "out of range: nothing happens");
+    }
+
+    #[tokio::test]
+    async fn unavailable_tracks_are_always_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctl = controller(dir.path());
+        play(&mut ctl, &["a", "b", "c", "d", "e", "f"]);
+        for want in ["b", "c", "d", "e", "f"] {
+            fail(&mut ctl, PlaybackErrorKind::Unavailable);
+            assert_eq!(current(&ctl), want);
+            assert!(!ctl.is_stopped());
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_after_three_transient_errors_in_a_row_until_a_track_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctl = controller(dir.path());
+        play(&mut ctl, &["a", "b", "c", "d", "e", "f"]);
+        fail(&mut ctl, PlaybackErrorKind::Transient);
+        fail(&mut ctl, PlaybackErrorKind::Transient);
+        assert_eq!(current(&ctl), "c");
+        ctl.on_event(&PlayerEvent::Playing { track_id: "c".into(), position_ms: 0, duration_ms: 200_000 });
+        fail(&mut ctl, PlaybackErrorKind::Transient);
+        fail(&mut ctl, PlaybackErrorKind::Unavailable);
+        fail(&mut ctl, PlaybackErrorKind::Transient);
+        assert_eq!(current(&ctl), "f");
+        assert!(!ctl.is_stopped(), "count reset when c played; unavailable ones don't count");
+        fail(&mut ctl, PlaybackErrorKind::Transient);
+        assert_eq!(current(&ctl), "f", "third transient error in a row: stays on it");
+        assert!(ctl.is_stopped());
+        assert!(matches!(ctl.persist(), Persist::Keep(_)), "network down: keep the saved queue");
+    }
+
+    #[tokio::test]
+    async fn errors_of_a_track_the_queue_left_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctl = controller(dir.path());
+        play(&mut ctl, &["a", "b"]);
+        ctl.on_event(&PlayerEvent::Error { track_id: "zz".into(), message: "test".into(), kind: PlaybackErrorKind::Transient });
+        assert_eq!(current(&ctl), "a");
+        assert_eq!(ctl.transient_errors, 0);
+    }
+
+    #[tokio::test]
+    async fn gapless_takes_over_into_a_shuffled_repeat_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctl = controller(dir.path());
+        play(&mut ctl, &["a", "b", "c", "d"]);
+        ctl.set_shuffle(true);
+        let last = ctl.queue.upcoming_context().len() - 1;
+        ctl.skip_to_context(last, "test");
+        let ended = current(&ctl);
+        let next = ctl.queue.peek_next().expect("first track of the next round").id.clone();
+        ctl.on_event(&PlayerEvent::EndOfTrack { track_id: ended.clone(), next: Some(next.clone()) });
+        assert_eq!(current(&ctl), next);
+        assert_eq!(ctl.start.as_ref().unwrap().track_id, ended, "taken over gaplessly, not restarted");
+        assert_eq!(ctl.queue.played_items(1)[0].track.id, ended);
     }
 }

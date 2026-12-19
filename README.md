@@ -218,9 +218,13 @@ unlists it. Controlling other devices: "Remote control" above.
   stream blocks on the network), position from what the output actually consumed, gapless
   preload of the next track, volume normalisation from the Spotify header (track or album gain +
   level, clamped to the peak), prefetch of the next 3 tracks into the audio cache.
-- **Queue** (fastify-core's `playback/queue.rs`): context + play order, hand-queued tracks before the context
-  continues, shuffle (remembered per context), repeat off/context/track, autoplay appended when
-  one context track is left.
+- **Queue** (fastify-core's `playback/queue.rs`): one play order (played, current, upcoming),
+  hand-queued tracks before the context continues and kept in the history once played (previous
+  goes back through them, last 100), jumps put the skipped tracks in the history, shuffle
+  (remembered per context), repeat off/context/track, autoplay appended when one context track
+  is left. A new context starts a fresh history and keeps the unplayed hand-queued tracks.
+- **Playback errors** (core's `rules::playback_error`): unavailable tracks (no playable file,
+  unknown) are skipped; playback stops after 3 transient (network) errors in a row.
 - **Service** (`src/spotify.rs`): cache-first library (JSON snapshots, refreshed in the
   background), recently played (Spotify's + our own), search, likes, lyrics, covers
   (`i.scdn.co`, 640 px for now playing, 64/160 px for rows, disk cache of 256 MB).

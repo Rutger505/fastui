@@ -518,7 +518,7 @@ impl App {
             self.status = ctl.player().status().borrow().clone();
             self.status_at = Instant::now();
         }
-        if let PlayerEvent::Error { track_id, message } = ev {
+        if let PlayerEvent::Error { track_id, message, .. } = ev {
             self.notify(format!("can't play {track_id}: {message}"), true);
         }
         if !matches!(ev, PlayerEvent::Playing { .. }) || self.top().kind == PageKind::Tab(Tab::Queue) {

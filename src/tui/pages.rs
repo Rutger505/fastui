@@ -453,7 +453,8 @@ pub fn build(kind: &PageKind, data: &Data) -> (Vec<Item>, Vec<Track>, Option<Con
     }
 }
 
-/// The Queue tab: now playing, hand-queued, then the context (capped).
+/// The Queue tab: now playing, then the upcoming tracks in play order (hand-queued ones first,
+/// unless previous went back past them), capped. Played tracks aren't listed.
 pub fn queue_items(q: &Queue) -> (Vec<Item>, String) {
     const MAX_UPCOMING: usize = 300;
     let mut items = Vec::new();
@@ -466,25 +467,38 @@ pub fn queue_items(q: &Queue) -> (Vec<Item>, String) {
         };
         items.push(Item::Track { track: t.clone(), role: TrackRole::Current, note });
     }
-    let user: Vec<&Track> = q.user_queue().collect();
-    if !user.is_empty() {
-        items.push(Item::Header("Next in queue".into()));
-        items.extend(user.iter().enumerate().map(|(i, t)| Item::Track { track: (*t).clone(), role: TrackRole::Queued(i), note: None }));
-    }
-    let up = q.upcoming_context();
-    if !up.is_empty() {
-        let from = q.context().map(|c| format!("Next from {}", c.title)).unwrap_or_else(|| "Next up".into());
-        items.push(Item::Header(from));
-        items.extend(up.iter().take(MAX_UPCOMING).enumerate().map(|(i, (t, o))| Item::Track {
-            track: (*t).clone(),
-            role: TrackRole::Upcoming(i),
-            note: (*o == Origin::Autoplay).then_some("autoplay"),
-        }));
-        if up.len() > MAX_UPCOMING {
-            items.push(Item::Info(format!("… and {} more", up.len() - MAX_UPCOMING)));
+    let queued = q.user_queue().count();
+    let context = q.upcoming_len() - queued;
+    let (mut queued_i, mut context_i) = (0, 0);
+    let mut in_queued_run = None;
+    for it in q.upcoming_items(queued + MAX_UPCOMING) {
+        let is_queued = it.origin == Origin::Queued;
+        if is_queued {
+            if in_queued_run != Some(true) {
+                items.push(Item::Header("Next in queue".into()));
+            }
+        } else {
+            if context_i == MAX_UPCOMING {
+                continue;
+            }
+            if in_queued_run != Some(false) {
+                items.push(Item::Header(q.context().map(|c| format!("Next from {}", c.title)).unwrap_or_else(|| "Next up".into())));
+            }
         }
+        in_queued_run = Some(is_queued);
+        let (role, note) = if is_queued {
+            queued_i += 1;
+            (TrackRole::Queued(queued_i - 1), None)
+        } else {
+            context_i += 1;
+            (TrackRole::Upcoming(context_i - 1), (it.origin == Origin::Autoplay).then_some("autoplay"))
+        };
+        items.push(Item::Track { track: it.track.clone(), role, note });
     }
-    let sub = format!("{} queued · {} up next", user.len(), up.len());
+    if context > MAX_UPCOMING {
+        items.push(Item::Info(format!("… and {} more", context - MAX_UPCOMING)));
+    }
+    let sub = format!("{queued} queued · {context} up next");
     (items, sub)
 }
 
@@ -651,5 +665,44 @@ mod tests {
         assert_eq!(format_ms(61_000), "1:01");
         assert_eq!(format_ms(3_725_000), "1:02:05");
         assert_eq!(group_thousands(1_234_567), "1,234,567");
+    }
+
+    fn queue_rows(q: &Queue) -> Vec<String> {
+        queue_items(q)
+            .0
+            .iter()
+            .map(|i| match i {
+                Item::Header(h) => format!("# {h}"),
+                Item::Track { track, role, .. } => format!("{} {role:?}", track.id),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queue_lists_upcoming_in_play_order_without_history() {
+        use crate::queue::Advance;
+        let mut q = Queue::new();
+        q.set_context(Some(ContextInfo::liked()), vec![track("a"), track("b"), track("c")], Some(0), false);
+        q.advance(Advance::User);
+        q.add_to_queue(track("x"));
+        q.add_to_queue(track("y"));
+        assert_eq!(
+            queue_rows(&q),
+            ["# Now playing", "b Current", "# Next in queue", "x Queued(0)", "y Queued(1)", "# Next from Liked Songs", "c Upcoming(0)"]
+        );
+        // Played queued tracks stay in the history (not listed); going back puts them in
+        // play order again, behind the context track before them.
+        q.advance(Advance::User);
+        q.advance(Advance::User);
+        assert_eq!(queue_rows(&q), ["# Now playing", "y Current", "# Next from Liked Songs", "c Upcoming(0)"]);
+        q.previous();
+        q.previous();
+        q.previous();
+        assert_eq!(
+            queue_rows(&q),
+            ["# Now playing", "a Current", "# Next from Liked Songs", "b Upcoming(0)", "# Next in queue", "x Queued(0)", "y Queued(1)", "# Next from Liked Songs", "c Upcoming(1)"]
+        );
+        assert_eq!(queue_items(&q).1, "2 queued · 2 up next");
     }
 }

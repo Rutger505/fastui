@@ -14,6 +14,7 @@ use super::decoder::{Decoder, Resampler};
 use super::output::{Buffer, Output};
 use super::{Command, PlayRequest, PlayState, PlayerEvent, Status, TICK_MS};
 use crate::config::NormalisationLevel;
+use crate::rules::PlaybackErrorKind;
 
 /// Poll interval while the buffer is full or nothing decodes.
 const IDLE: Duration = Duration::from_millis(20);
@@ -366,9 +367,10 @@ impl Engine {
     }
 
     fn fail(&mut self, id: &str, e: anyhow::Error) {
-        error!("playback of {id} failed: {e:#}");
+        let kind = error_kind(&e);
+        error!("playback of {id} failed ({kind:?}): {e:#}");
         self.stop_all();
-        self.emit(PlayerEvent::Error { track_id: id.to_string(), message: format!("{e:#}") });
+        self.emit(PlayerEvent::Error { track_id: id.to_string(), message: format!("{e:#}"), kind });
     }
 
     fn gain(&self, norm: Option<NormalisationData>, album: bool, id: &str) -> (f32, Option<f32>) {
@@ -605,5 +607,30 @@ impl Engine {
             self.status.send_modify(|s| s.position_ms = pos);
             self.emit(PlayerEvent::Playing { track_id: id, position_ms: pos, duration_ms: dur });
         }
+    }
+}
+
+/// Unavailable: the core found no playable file or no such track, retrying won't help. Anything
+/// else (network, CDN, a stream cut off mid-decode) might work on the next try.
+fn error_kind(e: &anyhow::Error) -> PlaybackErrorKind {
+    let unavailable = e
+        .chain()
+        .filter_map(|c| c.downcast_ref::<CoreError>())
+        .any(|c| matches!(c, CoreError::Unplayable { .. } | CoreError::NotFound { .. }));
+    if unavailable { PlaybackErrorKind::Unavailable } else { PlaybackErrorKind::Transient }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unplayable_and_unknown_tracks_are_unavailable_the_rest_transient() {
+        let open = |e: CoreError| Err::<(), _>(e).context("opening track t1").unwrap_err();
+        assert_eq!(error_kind(&open(CoreError::Unplayable { msg: "no Ogg Vorbis file".into() })), PlaybackErrorKind::Unavailable);
+        assert_eq!(error_kind(&open(CoreError::NotFound { msg: "invalid track id".into() })), PlaybackErrorKind::Unavailable);
+        assert_eq!(error_kind(&open(CoreError::Network { msg: "timeout".into() })), PlaybackErrorKind::Transient);
+        assert_eq!(error_kind(&open(CoreError::Other { msg: "ENOENT".into() })), PlaybackErrorKind::Transient);
+        assert_eq!(error_kind(&anyhow::anyhow!("decoding a Vorbis packet")), PlaybackErrorKind::Transient);
     }
 }
