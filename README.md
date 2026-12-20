@@ -151,7 +151,8 @@ Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `m
   TUI starts with that track paused there (whole queue, shuffle, repeat), play resumes; saved on
   queue changes, pause, every 15 s while playing and on quit, removed when the queue ended
 - Cache (audio `audio/`, covers `covers/`, library snapshots `library/`): `~/.cache/fastui`
-- State: `update.failed` (auto-update)
+- State: `state.json` (last volume, written a second after it last changed and on quit; wins
+  over the config's `volume` on start), `update.failed` (auto-update)
 - Log: `~/.local/state/fastui/fastui.log` (`fastui.log.1` = previous, rotated at 8 MB);
   `stderr.log` next to it catches anything printed to stderr while the TUI runs
 
@@ -169,7 +170,7 @@ log_level = "debug"          # or EnvFilter syntax; RUST_LOG wins
 audio_cache_mb = 8192        # least recently played tracks are evicted beyond it
 normalisation = true         # Spotify's "Normalize volume"
 normalisation_level = "normal"  # quiet (-5 dB), normal, loud (+3 dB)
-volume = 100                 # start volume 0..100
+volume = 100                 # start volume 0..100 until fastui saved one (state.json)
 covers = true                # covers in the TUI
 
 [connect]                    # Spotify Connect receiver (while the TUI runs)

@@ -11,6 +11,7 @@ pub mod player;
 pub mod remote;
 pub mod resume;
 pub mod spotify;
+pub mod state;
 pub mod tui;
 pub mod update;
 
