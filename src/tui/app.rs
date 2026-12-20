@@ -46,6 +46,8 @@ pub enum Msg {
     /// A Spotify Connect request/event for the local player.
     ConnectRequest(Box<fastify_core::IncomingRequest>),
     Mpris(mpris::Command),
+    /// `update-listen` installed a build of this commit; this process still runs the old one.
+    UpdateInstalled(String),
 }
 
 /// A playback action, routed to local playback or the remote target (`App::control`).
@@ -157,6 +159,8 @@ pub struct App {
     pub lyrics: HashMap<String, LyricsState>,
     pub username: Option<String>,
     pub connect_error: Option<String>,
+    /// Commit of a newer build installed while running (status line asks for a restart).
+    pub update_installed: Option<String>,
     /// Remote control (Connect devices, Jam): which target the playback keys control.
     pub remote: Remote,
     pub(crate) commander: Option<Commander>,
@@ -204,6 +208,7 @@ impl App {
             search_due: None,
             liked: HashSet::new(),
             notice: None,
+            update_installed: None,
             help: None,
             status: Status::default(),
             status_at: Instant::now(),
@@ -254,6 +259,10 @@ impl App {
         remote::spawn_watch(core.clone(), self.remote_sink());
         remote::spawn_jam_watch(core.clone(), self.remote_sink());
         self.commander = Some(Commander::start(core, self.remote_sink()));
+        let tx = self.tx.clone();
+        tokio::spawn(crate::update::watch::watch_installed(move |c| {
+            let _ = tx.send(Msg::UpdateInstalled(c));
+        }));
         self.ensure(DataKey::Recent, false);
         self.ensure(DataKey::Playlists, false);
         // Liked: the ♥ marks and the Liked tab.
@@ -418,6 +427,10 @@ impl App {
             Msg::Remote(m) => self.on_remote(m),
             Msg::ConnectRequest(req) => self.on_connect_request(*req),
             Msg::Mpris(cmd) => self.on_mpris(cmd),
+            Msg::UpdateInstalled(commit) => {
+                self.notify(format!("new version installed ({}): restart fastui to use it", crate::update::short(&commit)), false);
+                self.update_installed = Some(commit);
+            }
             Msg::Connected(r) => {
                 match r {
                     Ok(u) => {
