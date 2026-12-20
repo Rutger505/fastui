@@ -108,6 +108,7 @@ pub enum LyricsState {
 pub enum Input {
     Search,
     Filter,
+    LibraryFilter,
 }
 
 pub struct Notice {
@@ -130,8 +131,10 @@ pub struct App {
     pub panes: Vec<(Pane, Rect)>,
     pub stack: Vec<Page>,
     pub nav_sel: usize,
+    /// Row in `library_view()`.
     pub lib_sel: usize,
     pub lib_offset: usize,
+    pub lib_filter: Option<String>,
     pub data: HashMap<DataKey, Data>,
     pub loading: HashSet<DataKey>,
     pub errors: HashMap<DataKey, String>,
@@ -186,6 +189,7 @@ impl App {
             nav_sel: 0,
             lib_sel: 0,
             lib_offset: 0,
+            lib_filter: None,
             data: HashMap::new(),
             loading: HashSet::new(),
             errors: HashMap::new(),
@@ -338,7 +342,7 @@ impl App {
             }
         }
         if *key == DataKey::Playlists {
-            self.lib_sel = self.lib_sel.min(self.library_len().saturating_sub(1));
+            self.lib_sel = self.lib_sel.min(self.library_view().len().saturating_sub(1));
         }
         self.dirty = true;
     }
@@ -357,6 +361,36 @@ impl App {
 
     fn library_info(&self, i: usize) -> ContextInfo {
         if i == 0 { ContextInfo::liked() } else { self.library()[i - 1].info() }
+    }
+
+    /// Sidebar indices (see `library_len`) that match the library filter.
+    pub fn library_view(&self) -> Vec<usize> {
+        let Some(needle) = self.lib_filter.as_deref().map(str::to_lowercase).filter(|f| !f.is_empty()) else {
+            return (0..self.library_len()).collect();
+        };
+        let lib = self.library();
+        let has = |s: &str| s.to_lowercase().contains(&needle);
+        (0..self.library_len())
+            .filter(|&i| if i == 0 { has("Liked Songs") } else { has(&lib[i - 1].name) || has(&lib[i - 1].owner_name) })
+            .collect()
+    }
+
+    fn library_selected(&self) -> Option<usize> {
+        self.library_view().get(self.lib_sel).copied()
+    }
+
+    /// Keeps the selected entry selected when it's still listed, else the first match.
+    fn refilter_library(&mut self, keep: Option<usize>) {
+        let view = self.library_view();
+        self.lib_sel = keep.and_then(|k| view.iter().position(|&i| i == k)).unwrap_or(0);
+        self.lib_offset = 0;
+    }
+
+    fn clear_library_filter(&mut self) {
+        let keep = self.library_selected();
+        self.lib_filter = None;
+        self.refilter_library(keep);
+        debug!("library filter cleared");
     }
 
     // --- messages ---
@@ -815,6 +849,26 @@ impl App {
 
     // --- search ---
 
+    /// `/`: search within the focused pane; on the Search tab that's its search box.
+    fn search_here(&mut self) {
+        match self.focus {
+            Pane::Library => {
+                debug!("filter library");
+                self.input = Some(Input::LibraryFilter);
+                self.lib_filter.get_or_insert_with(String::new);
+            }
+            Pane::Main if self.top().kind == PageKind::Tab(Tab::Search) => self.start_search_input(),
+            Pane::Main if self.top().kind == PageKind::NowPlaying => debug!("search ignored: now playing has no list"),
+            Pane::Main => {
+                debug!("filter {}", self.top().title());
+                self.input = Some(Input::Filter);
+                self.top_mut().filter.get_or_insert_with(String::new);
+            }
+            p => debug!("search ignored: {p:?} pane has no list"),
+        }
+        self.keymap.clear_pending();
+    }
+
     fn start_search_input(&mut self) {
         if self.root_tab() != Tab::Search || self.stack.len() > 1 {
             self.switch_tab(Tab::Search);
@@ -901,9 +955,11 @@ impl App {
             }
             return;
         }
+        let lib_keep = self.library_selected();
         let text = match mode {
             Input::Search => &mut self.search_text,
             Input::Filter => self.stack.last_mut().expect("stack").filter.get_or_insert_with(String::new),
+            Input::LibraryFilter => self.lib_filter.get_or_insert_with(String::new),
         };
         let mut changed = false;
         match ch.code {
@@ -924,7 +980,7 @@ impl App {
                 return;
             }
             Code::Backspace => {
-                if text.pop().is_none() && mode == Input::Filter {
+                if text.pop().is_none() && mode != Input::Search {
                     self.leave_input(mode, true);
                     return;
                 }
@@ -953,18 +1009,22 @@ impl App {
                     self.search_due = (n >= 2).then(|| Instant::now() + SEARCH_DEBOUNCE);
                 }
                 Input::Filter => self.top_mut().refilter(),
+                Input::LibraryFilter => self.refilter_library(lib_keep),
             }
         }
     }
 
     fn leave_input(&mut self, mode: Input, cancel: bool) {
         self.input = None;
-        if mode == Input::Filter && cancel {
-            let p = self.top_mut();
-            p.filter = None;
-            p.refilter();
-        } else if mode == Input::Filter && self.top().filter.as_deref() == Some("") {
-            self.top_mut().filter = None;
+        match mode {
+            Input::Filter if cancel => {
+                let p = self.top_mut();
+                p.filter = None;
+                p.refilter();
+            }
+            Input::Filter if self.top().filter.as_deref() == Some("") => self.top_mut().filter = None,
+            Input::LibraryFilter if cancel || self.lib_filter.as_deref() == Some("") => self.clear_library_filter(),
+            _ => {}
         }
         self.dirty = true;
     }
@@ -992,13 +1052,7 @@ impl App {
                 }
             }
             PlaySelected => self.play_selected(),
-            Search => self.start_search_input(),
-            Filter => {
-                if self.focus == Pane::Main && self.top().kind != PageKind::NowPlaying {
-                    self.input = Some(Input::Filter);
-                    self.top_mut().filter.get_or_insert_with(String::new);
-                }
-            }
+            Search => self.search_here(),
             PlayPause => self.control(Control::PlayPause),
             Next => self.control(Control::Next),
             Previous => self.control(Control::Previous),
@@ -1031,7 +1085,7 @@ impl App {
             },
             Refresh => self.refresh(),
             TabHome => self.switch_tab(Tab::Home),
-            TabSearch => self.switch_tab(Tab::Search),
+            TabSearch => self.start_search_input(),
             TabLiked => self.switch_tab(Tab::Liked),
             TabPlaylists => self.switch_tab(Tab::Playlists),
             TabAlbums => self.switch_tab(Tab::Albums),
@@ -1044,6 +1098,8 @@ impl App {
                     let p = self.top_mut();
                     p.filter = None;
                     p.refilter();
+                } else if self.focus == Pane::Library && self.lib_filter.is_some() {
+                    self.clear_library_filter();
                 }
                 self.notice = None;
             }
@@ -1088,7 +1144,7 @@ impl App {
                 }
             }
             Pane::Nav => self.nav_sel = clamp_move(self.nav_sel, delta, Tab::ALL.len()),
-            Pane::Library => self.lib_sel = clamp_move(self.lib_sel, delta, self.library_len()),
+            Pane::Library => self.lib_sel = clamp_move(self.lib_sel, delta, self.library_view().len()),
             Pane::Player => {}
         }
     }
@@ -1098,7 +1154,8 @@ impl App {
             Pane::Nav => self.switch_tab(Tab::ALL[self.nav_sel]),
             Pane::Library => {
                 self.last_side = Pane::Library;
-                let info = self.library_info(self.lib_sel);
+                let Some(i) = self.library_selected() else { return };
+                let info = self.library_info(i);
                 self.open_context(info, true, None);
             }
             Pane::Player => self.toggle_now_playing(),
@@ -1630,7 +1687,10 @@ impl App {
     /// one when the context shuffles).
     fn play_selected(&mut self) {
         let info = match self.focus {
-            Pane::Library => self.library_info(self.lib_sel),
+            Pane::Library => match self.library_selected() {
+                Some(i) => self.library_info(i),
+                None => return,
+            },
             Pane::Main => match self.top().selected().cloned() {
                 Some(Item::Context { info, .. }) => info,
                 Some(Item::Track { track, role, .. }) => return self.play_track(track, role),
