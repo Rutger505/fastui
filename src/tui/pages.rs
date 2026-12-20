@@ -348,9 +348,14 @@ impl Page {
         (self.height / 2).max(1) as isize
     }
 
-    /// Scroll so the selection is visible in `height` lines; returns the first visible view index.
+    /// Scroll so the selection plus up to `SCROLL_OFF` rows below it are visible in `height`
+    /// lines; returns the first visible view index.
     pub fn scroll_into_view(&mut self, height: u16) -> usize {
         self.height = height;
+        if self.view.is_empty() {
+            self.offset = 0;
+            return 0;
+        }
         if self.sel < self.offset {
             self.offset = self.sel;
             // Show the header right above the first row too.
@@ -358,13 +363,32 @@ impl Page {
                 self.offset -= 1;
             }
         }
-        let used = |from: usize, to: usize| -> u16 { (from..=to).map(|v| self.items[self.view[v]].height()).sum() };
-        while self.offset < self.sel && used(self.offset, self.sel) > height {
-            self.offset += 1;
-        }
-        self.offset = self.offset.min(self.view.len().saturating_sub(1));
+        self.offset = scroll_offset(self.offset, self.sel, self.view.len(), height, |v| self.items[self.view[v]].height());
         self.offset
     }
+}
+
+/// Rows kept visible below the selection, like vim's `scrolloff`.
+pub const SCROLL_OFF: usize = 2;
+
+/// First visible index so that `sel` and up to `SCROLL_OFF` rows below it fit in `height` lines,
+/// scrolling down from `offset` only as far as needed. Rows past the end of the list don't count,
+/// and in a pane too short for the margin the selected row itself wins.
+pub fn scroll_offset(offset: usize, sel: usize, len: usize, height: u16, row_height: impl Fn(usize) -> u16) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let sel = sel.min(len - 1);
+    let mut offset = offset.min(sel);
+    let used = |from: usize, to: usize| -> u16 { (from..=to).map(&row_height).sum() };
+    let mut end = sel;
+    while end < (sel + SCROLL_OFF).min(len - 1) && used(sel, end + 1) <= height {
+        end += 1;
+    }
+    while offset < sel && used(offset, end) > height {
+        offset += 1;
+    }
+    offset
 }
 
 /// Build a page's items from its data.
@@ -658,6 +682,74 @@ mod tests {
         p.refilter();
         assert_eq!(p.view.len(), 11);
         assert!(p.sel < 11);
+    }
+
+    fn tracks_page(n: usize) -> Page {
+        let tracks: Vec<Track> = (0..n).map(|i| track(&format!("x{i}"))).collect();
+        let mut p = Page::new(PageKind::Tab(Tab::Liked));
+        let (items, t, ctx, _) = build(&p.kind, &Data::Tracks(tracks));
+        p.set_items(items, t, ctx, None);
+        p
+    }
+
+    #[test]
+    fn scroll_keeps_two_rows_below_selection() {
+        // 10 lines = five 2-line rows.
+        let mut p = tracks_page(20);
+        assert_eq!(p.scroll_into_view(10), 0);
+        p.move_by(2);
+        assert_eq!(p.scroll_into_view(10), 0, "rows 3 and 4 still fit below");
+        p.move_by(1);
+        assert_eq!(p.scroll_into_view(10), 1, "row 5 needs one scroll");
+        p.move_by(5);
+        assert_eq!(p.scroll_into_view(10), 6);
+        p.move_by(-1);
+        assert_eq!(p.scroll_into_view(10), 6, "moving up inside the view doesn't scroll");
+    }
+
+    #[test]
+    fn scroll_at_end_shows_remaining_rows_without_gap() {
+        let mut p = tracks_page(20);
+        p.move_by(18);
+        assert_eq!(p.scroll_into_view(10), 15, "only one row left below: no empty space past it");
+        p.bottom();
+        assert_eq!(p.scroll_into_view(10), 15);
+    }
+
+    #[test]
+    fn scroll_in_short_pane_keeps_selection_visible() {
+        let mut p = tracks_page(20);
+        p.move_by(5);
+        assert_eq!(p.scroll_into_view(3), 5, "room for the selection only");
+        p.move_by(1);
+        assert_eq!(p.scroll_into_view(4), 6, "selection + one row below");
+        assert_eq!(p.scroll_into_view(1), 6, "pane shorter than a row: still starts at the selection");
+    }
+
+    #[test]
+    fn scroll_margin_counts_header_as_row() {
+        let r = SearchResults { tracks: vec![track("a"), track("b"), track("c")], artists: vec![Artist { id: "z".into(), name: "Z".into(), image_url: None }], ..Default::default() };
+        let mut p = Page::new(PageKind::Tab(Tab::Search));
+        let (items, tracks, ctx, _) = build(&p.kind, &Data::Search(r));
+        p.set_items(items, tracks, ctx, None);
+        let heights: Vec<u16> = p.view.iter().map(|&v| p.items[v].height()).collect();
+        assert_eq!(heights, [1, 2, 2, 2, 1, 2], "tracks header, 3 tracks, artists header, artist");
+        p.move_by(2);
+        assert_eq!(p.sel, 3);
+        // Margin = artists header (1 line) + artist (2 lines): 2 + 1 + 2 = 5 lines from the selection.
+        assert_eq!(p.scroll_into_view(9), 1);
+        assert_eq!(p.scroll_into_view(7), 2);
+    }
+
+    #[test]
+    fn scroll_offset_for_one_line_rows() {
+        let one = |_| 1;
+        assert_eq!(scroll_offset(0, 7, 20, 10, one), 0);
+        assert_eq!(scroll_offset(0, 8, 20, 10, one), 1);
+        assert_eq!(scroll_offset(0, 19, 20, 10, one), 10);
+        assert_eq!(scroll_offset(0, 5, 20, 2, one), 5);
+        assert_eq!(scroll_offset(0, 5, 20, 1, one), 5);
+        assert_eq!(scroll_offset(9, 9, 0, 10, one), 0);
     }
 
     #[test]
