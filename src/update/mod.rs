@@ -6,9 +6,6 @@
 //!   every 30 min; runs `fastui update` when main differs from the installed build.
 //! - `fastui setup` ([`setup`]): the systemd user unit running the listener.
 //! - `fastui update-status` ([`status`]).
-//!
-//! Never `cargo install --git` with a kept target dir: git sources aren't content-fingerprinted,
-//! it reinstalls the old build. Hence the local clone + `--path` (mtime fingerprints).
 
 pub mod listen;
 pub mod push;
