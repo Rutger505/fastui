@@ -645,7 +645,10 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
     if img.enabled {
         right.push_str(&format!(" · {}", img.protocol_name()));
     }
-    let rx = put_right(buf, area.right().saturating_sub(1), area.y, &right, Style::default().fg(FAINT));
+    let mut rx = put_right(buf, area.right().saturating_sub(1), area.y, &right, Style::default().fg(FAINT));
+    if app.update_installed.is_some() {
+        rx = put_right(buf, rx.saturating_sub(1), area.y, "new version installed: restart ·", Style::default().fg(ACCENT));
+    }
     let w = rx.saturating_sub(area.x + 2);
     let pending = app.keymap.pending();
     if let Some(n) = &app.notice {
