@@ -6,10 +6,12 @@
 //!   every 30 min; runs `fastui update` when main differs from the installed build.
 //! - `fastui setup` ([`setup`]): the systemd user unit running the listener.
 //! - `fastui update-status` ([`status`]).
+//! - Running TUI ([`watch`]): status line asks for a restart once a new build is installed.
 
 pub mod listen;
 pub mod push;
 pub mod setup;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

@@ -36,7 +36,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - `src/tui/pages.rs`: `Tab`, `DataKey`, `Data`, `PageKind`, `Item`, `TrackRole`, `Page` (selection/scroll/filter), `build()` data → rows, `queue_items`/`remote_queue_items`.
 - `src/tui/ui.rs`: all drawing; `draw` lays out and sets `app.panes`, `draw_list`/`draw_track_row`/`draw_bar`/`draw_now_playing`/`draw_picker`/`draw_help`; colour consts at the top.
 - `src/tui/focus.rs` `Pane` + spatial `neighbor`; `src/tui/term.rs` terminal enter/restore, stderr → `stderr.log`, alsa.
-- `src/update/`: `mod.rs` `fastui update` (clone + `cargo install --path`, verify), status, failed state; `listen.rs` `update-listen` (checks, schedule, re-exec); `push.rs` ntfy push stream; `setup.rs` systemd user unit.
+- `src/update/`: `mod.rs` `fastui update` (clone + `cargo install --path`, verify), status, failed state; `listen.rs` `update-listen` (checks, schedule, re-exec); `push.rs` ntfy push stream; `setup.rs` systemd user unit; `watch.rs` running TUI notices an installed new build (status line).
 - `build.rs` embeds the git commit (`FASTUI_COMMIT`, `--version`, hidden `--build-commit`).
 - Core source (Rutger505/fastify `rust/core/src/`, at the pinned rev): `../fastify` if its HEAD matches, else `$CARGO_HOME/git/checkouts/fastify-*/<rev7>/` (default `~/.cargo`). `FastifyCore` API = `impl FastifyCore` in `lib.rs`: `grep -n 'pub .*fn'` it instead of reading files. Queue model `playback/queue.rs`.
 

@@ -116,7 +116,10 @@ fastui follows GitHub `main`; every push to main is a release.
   CARGO_HOME, `~/.cargo`; a cargo config `install.root` isn't read). Afterwards the installed
   binary's commit (hidden `--build-commit`) must equal the fetched one, else it fails. Already up
   to date: says so, exit 0. One at a time (`~/.cache/fastui/update.lock`; a second one waits,
-  then usually finds nothing to do). A running TUI keeps running the old binary.
+  then usually finds nothing to do). A running TUI keeps running the old binary, but notices the
+  new build (its binary's mtime, checked every 30 s, then `--build-commit`): a notice plus
+  `new version installed: restart` on the right of the status line. A newer main that isn't
+  installed yet shows nothing.
 - `fastui update-listen`: the checker, run by the systemd user unit `fastui-update`. Check =
   `git ls-remote` main vs the commit of the installed binary (`<root>/bin/fastui
   --build-commit`). When: at start (failed checks retry after 5 s, doubling up to 5 min, until

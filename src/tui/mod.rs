@@ -289,6 +289,25 @@ mod tests {
         assert_eq!(app.top().selected_key().as_deref(), Some("c:album_a1"));
     }
 
+    #[tokio::test]
+    async fn installed_update_asks_for_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(!screen(&t).contains("new version installed"));
+
+        app.on_msg(Msg::UpdateInstalled("0123456789abcdef0123456789abcdef01234567".into()), &mut images);
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("new version installed (0123456): restart fastui to use it"), "{s}");
+        assert!(s.contains("new version installed: restart · ? help"), "{s}");
+
+        app.notice = None;
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("new version installed: restart · ? help"));
+    }
+
     fn remote_state() -> fastify_core::RemoteState {
         use fastify_core::{RemoteDevice, RemoteState, RemoteTrack};
         let rt = |id: &str, provider: &str| RemoteTrack { uri: format!("spotify:track:{id}"), provider: provider.into(), ..Default::default() };
