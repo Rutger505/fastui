@@ -544,7 +544,7 @@ mod tests {
         let (mut app, mut images, _rx) = test_app(dir.path());
         let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
-        app.on_key(key('/'));
+        app.on_key(key('2'));
         assert_eq!(app.input, Some(app::Input::Search));
         for c in "abc j".chars() {
             app.on_key(key(c));
@@ -557,11 +557,97 @@ mod tests {
         assert_eq!(app.focus, Pane::Library);
         app.on_key(ctrl('l'));
         assert_eq!(app.focus, Pane::Main);
-        // `/` from another tab jumps back to Search with the input focused.
-        app.on_key(key('1'));
+        // On the Search tab `/` is its own search: the box.
         app.on_key(key('/'));
+        assert_eq!(app.input, Some(app::Input::Search));
+        app.on_key(esc());
+        // `2` from another tab jumps back to Search with the input focused.
+        app.on_key(key('1'));
+        app.on_key(key('2'));
         assert_eq!(app.root_tab(), pages::Tab::Search);
         assert_eq!(app.input, Some(app::Input::Search));
+        assert_eq!(app.search_text, "abc j", "the query stays");
+    }
+
+    fn esc() -> KeyEvent {
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    fn playlist(id: &str, name: &str) -> crate::models::Playlist {
+        crate::models::Playlist { id: id.into(), name: name.into(), owner: "me".into(), owner_name: String::new(), image_url: None, length: 2, collaborative: false }
+    }
+
+    #[tokio::test]
+    async fn slash_filters_the_open_playlist_and_stays_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.data.insert(DataKey::Playlists, Data::Playlists(vec![playlist("p1", "Nu Metal")]));
+        app.data.insert(DataKey::Playlist("p1".into()), Data::Tracks(vec![track("t1", "Change"), track("t2", "Digital Bath"), track("t3", "Passenger")]));
+        app.set_focus(Pane::Library);
+        app.on_key(key('j'));
+        app.on_key(enter());
+        assert!(matches!(app.top().kind, pages::PageKind::Context(_)));
+        let depth = app.stack.len();
+
+        app.on_key(key('/'));
+        assert_eq!(app.input, Some(app::Input::Filter));
+        for c in "bath".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("filter: bath█") && s.contains("1 match"), "{s}");
+        assert!(s.contains("Digital Bath") && !s.contains("Passenger"), "{s}");
+        app.on_key(enter());
+        assert_eq!(app.input, None);
+        assert_eq!(app.top().filter.as_deref(), Some("bath"), "Enter keeps it");
+        assert!(matches!(app.top().kind, pages::PageKind::Context(_)));
+        assert_eq!(app.stack.len(), depth);
+        assert_ne!(app.root_tab(), pages::Tab::Search);
+        app.on_key(esc());
+        assert_eq!(app.top().filter, None, "Esc clears it");
+
+        // Now Playing has no list.
+        app.on_key(key('i'));
+        app.on_key(key('/'));
+        assert_eq!(app.input, None);
+    }
+
+    #[tokio::test]
+    async fn slash_filters_the_library_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.data.insert(DataKey::Playlists, Data::Playlists(vec![playlist("p1", "Nu Metal"), playlist("p2", "Focus"), playlist("p3", "Metalcore")]));
+        app.set_focus(Pane::Library);
+        app.on_key(key('/'));
+        assert_eq!(app.input, Some(app::Input::LibraryFilter));
+        for c in "metal".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("Nu Metal") && s.contains("Metalcore"), "{s}");
+        assert!(!s.contains("Focus") && !s.contains("♥ Liked Songs"), "{s}");
+        assert!(s.contains("filter: metal█"), "{s}");
+        app.on_key(enter());
+        assert_eq!(app.input, None);
+        assert_eq!(app.lib_filter.as_deref(), Some("metal"), "Enter keeps it");
+        app.on_key(key('j'));
+        app.on_key(key('j'));
+        app.on_key(enter());
+        assert!(matches!(&app.top().kind, pages::PageKind::Context(i) if i.title == "Metalcore"), "selection follows the filtered list");
+
+        app.set_focus(Pane::Library);
+        app.on_key(esc());
+        assert_eq!(app.lib_filter, None, "Esc clears it");
+        assert_eq!(app.library_view().len(), 4);
+        assert_eq!(app.lib_sel, 3, "selection stays on Metalcore");
     }
 
     #[tokio::test]
