@@ -59,9 +59,12 @@ while typing in the search box; Escape is never needed for that.
   sidebar: open; on the bar: now playing view
 - `l`: open (on a track: its album); `h`/`Backspace`: back (at the first page: to the sidebar)
 - `P`: play the selected playlist/album/artist (or track) directly
-- `/`: search from anywhere (live results while typing, Enter searches now, Esc/↓ to the
-  results); in the box `<C-w>` deletes a word, `<C-u>` the line
-- `f`: filter the current list (Enter keeps it, Esc clears)
+- `/` (or `f`): search the focused list: the open page (playlist, album, Liked Songs, Queue, …)
+  or the Library pane. Live matches while typing, Enter keeps the filter, Esc clears it. Never
+  leaves the page; on the Search tab it focuses the search box, on Now Playing it does nothing
+- `2`: search Spotify from anywhere: the Search tab with the cursor in the box (live results
+  while typing, Enter searches now, Esc/↓ to the results); in the box `<C-w>` deletes a word,
+  `<C-u>` the line
 - Playback: `Space` play/pause, `n` next, `p` previous, `<`/`,` and `>`/`.` seek 5 s,
   `+`/`=` and `-`/`_` volume, `s` shuffle, `r` repeat off/all/one
 - `a`: add the selected track to the queue; `d`: remove it (Queue tab)
@@ -182,7 +185,9 @@ focus_left = ["<C-h>", "H"]
 ```
 
 Action names: `?` in the TUI lists them with their keys (also `Action` in `src/tui/keys.rs`).
-A key taken by an override is removed from the action that had it.
+A key taken by an override is removed from the action that had it. `search` is the local
+search (`/`); global search is `tab_search` (`2`). The old name `filter` still works: its keys
+are added to `search`'s.
 
 ## Spotify Connect
 
