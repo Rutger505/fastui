@@ -7,9 +7,6 @@
 //! - `fastui setup` ([`setup`]): the systemd user unit running the listener.
 //! - `fastui update-status` ([`status`]).
 //! - Running TUI ([`watch`]): status line asks for a restart once a new build is installed.
-//!
-//! Never `cargo install --git` with a kept target dir: git sources aren't content-fingerprinted,
-//! it reinstalls the old build. Hence the local clone + `--path` (mtime fingerprints).
 
 pub mod listen;
 pub mod push;

@@ -101,7 +101,6 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - Recently played from Spotify has no artists (the core drops them): Home shows artists only when played in fastui.
 - Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot).
 - `p` always goes to the previous track; a remote's "previous" restarts after 3 s (`connect.rs`), like Spotify's clients. Don't unify them.
-- Never `cargo install --git` with a kept `--target-dir`: git sources aren't content-fingerprinted, it reinstalls the old build. `update` clones + `cargo install --path`.
 - Update check compares the INSTALLED binary's `--build-commit`, never the running listener's `COMMIT` (stale after an update until it re-execs). Old binaries without `--build-commit` count as outdated.
 - `update-listen` picks `systemd-run` when INVOCATION_ID is set (any systemd unit, also e.g. buildq's): build output then lands in `journalctl --user -u fastui-update-run`, not on its stderr.
 - User units can't really order after `network-online.target` (system target): the startup check backoff is what covers boot without DNS.
