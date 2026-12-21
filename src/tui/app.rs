@@ -115,6 +115,21 @@ pub enum LyricsState {
     Failed(String),
 }
 
+/// Keys overlay: scroll offset and the `/` filter on keys + descriptions.
+#[derive(Debug, Default)]
+pub struct Help {
+    pub scroll: usize,
+    pub filter: String,
+    pub typing: bool,
+}
+
+impl Help {
+    pub fn matches(&self, keys: &str, desc: &str) -> bool {
+        let needle = self.filter.to_lowercase();
+        needle.is_empty() || keys.to_lowercase().contains(&needle) || desc.to_lowercase().contains(&needle)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Search,
@@ -162,7 +177,7 @@ pub struct App {
     pub search_due: Option<Instant>,
     pub liked: HashSet<String>,
     pub notice: Option<Notice>,
-    pub help: Option<usize>,
+    pub help: Option<Help>,
     pub status: Status,
     /// When `status` was last updated (position interpolation).
     pub status_at: Instant,
@@ -1079,13 +1094,50 @@ impl App {
     }
 
     fn help_key(&mut self, ch: Chord) {
-        let a = self.keymap.lookup(ch);
-        let scroll = self.help.unwrap_or(0);
-        match a {
-            Some(Action::Down) => self.help = Some(scroll + 1),
-            Some(Action::Up) => self.help = Some(scroll.saturating_sub(1)),
-            Some(Action::HalfPageDown | Action::PageDown) => self.help = Some(scroll + 10),
-            Some(Action::HalfPageUp | Action::PageUp) => self.help = Some(scroll.saturating_sub(10)),
+        let Some(help) = self.help.as_mut() else { return };
+        let editing_ctrl = ch.ctrl && matches!(ch.code, Code::Char('w') | Code::Char('u'));
+        if help.typing && (!(ch.ctrl || ch.alt) || editing_ctrl) {
+            match ch.code {
+                Code::Esc => {
+                    help.filter.clear();
+                    help.typing = false;
+                }
+                Code::Enter | Code::Down | Code::Up | Code::Tab => help.typing = false,
+                Code::Backspace => {
+                    if help.filter.pop().is_none() {
+                        help.typing = false;
+                    }
+                }
+                Code::Char('w') if ch.ctrl => {
+                    let trimmed = help.filter.trim_end().len();
+                    let cut = help.filter[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
+                    help.filter.truncate(cut);
+                }
+                Code::Char('u') if ch.ctrl => help.filter.clear(),
+                Code::Char(c) => help.filter.push(c),
+                _ => {}
+            }
+            help.scroll = 0;
+            if !help.typing {
+                debug!(filter = %help.filter, "help filter set");
+            }
+            return;
+        }
+        help.typing = false;
+        match self.keymap.lookup(ch) {
+            Some(Action::Down) => help.scroll += 1,
+            Some(Action::Up) => help.scroll = help.scroll.saturating_sub(1),
+            Some(Action::HalfPageDown | Action::PageDown) => help.scroll += 10,
+            Some(Action::HalfPageUp | Action::PageUp) => help.scroll = help.scroll.saturating_sub(10),
+            Some(Action::Search) => {
+                help.typing = true;
+                help.filter.clear();
+                help.scroll = 0;
+            }
+            Some(Action::Cancel) if !help.filter.is_empty() => {
+                help.filter.clear();
+                help.scroll = 0;
+            }
             Some(Action::Help | Action::Cancel | Action::Back) => self.help = None,
             Some(Action::Quit) => self.quit = true,
             Some(a @ (Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight)) => {
@@ -1244,7 +1296,7 @@ impl App {
             TabArtists => self.switch_tab(Tab::Artists),
             TabMadeForYou => self.switch_tab(Tab::MadeForYou),
             TabQueue => self.switch_tab(Tab::Queue),
-            Help => self.help = Some(0),
+            Help => self.help = Some(self::Help::default()),
             Cancel => {
                 if self.top().kind == PageKind::NowPlaying {
                     self.toggle_now_playing();
