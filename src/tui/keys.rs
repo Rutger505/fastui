@@ -281,8 +281,8 @@ actions! {
     TabMadeForYou "tab_made_for_you" "Made For You" ["7"];
     TabQueue "tab_queue" "Queue" ["8"];
     Help "help" "Help (this list)" ["?"];
-    Cancel "cancel" "Close overlay / leave input / clear filter" ["<Esc>"];
-    Quit "quit" "Quit" ["q", "<C-c>"];
+    Cancel "cancel" "Close view/overlay, leave input, clear filter" ["<Esc>", "q"];
+    Quit "quit" "Quit" ["<C-c>"];
 }
 
 /// Result of feeding one chord to the keymap.
@@ -464,11 +464,18 @@ mod tests {
     }
 
     #[test]
+    fn q_cancels_and_only_ctrl_c_quits() {
+        let mut km = Keymap::defaults();
+        assert_eq!(km.feed(Chord::plain('q')), Feed::Action(Action::Cancel));
+        assert_eq!(km.feed(ctrl('c')), Feed::Action(Action::Quit));
+    }
+
+    #[test]
     fn config_toml_keys_table() {
         let c: crate::config::Config = toml::from_str("[keys]\nquit = [\"Q\"]\nfocus_left = [\"<C-h>\", \"H\"]\n").unwrap();
         let mut km = Keymap::with_overrides(&c.keys).unwrap();
         assert_eq!(km.feed(Chord::plain('Q')), Feed::Action(Action::Quit));
-        assert_eq!(km.feed(Chord::plain('q')), Feed::Unbound);
+        assert_eq!(km.feed(ctrl('c')), Feed::Unbound);
         assert_eq!(km.feed(Chord::plain('H')), Feed::Action(Action::FocusLeft));
     }
 
