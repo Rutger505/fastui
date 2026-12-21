@@ -208,84 +208,105 @@ pub fn format_keys(keys: &[Chord]) -> String {
 }
 
 macro_rules! actions {
-    ($( $v:ident $name:literal $desc:literal [$($k:literal),*] ;)*) => {
+    ($( $cat:literal { $( $v:ident $name:literal $desc:literal [$($k:literal),*] ;)* } )*) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-        pub enum Action { $($v),* }
+        pub enum Action { $($($v),*),* }
 
         impl Action {
-            pub const ALL: &[Action] = &[$(Action::$v),*];
+            /// In help order: grouped by category.
+            pub const ALL: &[Action] = &[$($(Action::$v),*),*];
+            pub const CATEGORIES: &[&str] = &[$($cat),*];
 
             pub fn name(self) -> &'static str {
-                match self { $(Action::$v => $name),* }
+                match self { $($(Action::$v => $name,)*)* }
             }
 
             pub fn description(self) -> &'static str {
-                match self { $(Action::$v => $desc),* }
+                match self { $($(Action::$v => $desc,)*)* }
+            }
+
+            /// Heading it's listed under in the help overlay.
+            pub fn category(self) -> &'static str {
+                match self { $($(Action::$v => $cat,)*)* }
             }
 
             pub fn default_keys(self) -> &'static [&'static str] {
-                match self { $(Action::$v => &[$($k),*]),* }
+                match self { $($(Action::$v => &[$($k),*],)*)* }
             }
 
             pub fn from_name(s: &str) -> Option<Action> {
-                match s { $($name => Some(Action::$v),)* _ => None }
+                match s { $($($name => Some(Action::$v),)*)* _ => None }
             }
         }
     };
 }
 
 actions! {
-    FocusLeft "focus_left" "Focus the pane to the left (works in text input too)" ["<C-h>"];
-    FocusDown "focus_down" "Focus the pane below" ["<C-j>"];
-    FocusUp "focus_up" "Focus the pane above" ["<C-k>"];
-    FocusRight "focus_right" "Focus the pane to the right" ["<C-l>"];
-    Down "down" "Move down" ["j", "<Down>"];
-    Up "up" "Move up" ["k", "<Up>"];
-    Top "top" "Go to the top" ["gg", "<Home>"];
-    Bottom "bottom" "Go to the bottom" ["G", "<End>"];
-    HalfPageDown "half_page_down" "Half a page down" ["<C-d>"];
-    HalfPageUp "half_page_up" "Half a page up" ["<C-u>"];
-    PageDown "page_down" "A page down" ["<C-f>", "<PageDown>"];
-    PageUp "page_up" "A page up" ["<C-b>", "<PageUp>"];
-    Activate "activate" "Open (context) / play (track)" ["<Enter>"];
-    Open "open" "Open (on a track: its album)" ["l", "<Right>"];
-    Back "back" "Back (page history)" ["h", "<BS>", "<Left>"];
-    PlaySelected "play_selected" "Play the selected item directly (also playlists/albums)" ["P"];
-    Search "search" "Search the focused list (Search tab: the search box)" ["/", "f"];
-    PlayPause "play_pause" "Play/pause" ["<Space>"];
-    Next "next" "Next track" ["n"];
-    Previous "previous" "Previous track" ["p"];
-    SeekBack "seek_back" "Seek back 5 s" ["<lt>", ","];
-    SeekForward "seek_forward" "Seek forward 5 s" [">", "."];
-    VolumeUp "volume_up" "Volume up" ["+", "="];
-    VolumeDown "volume_down" "Volume down" ["-", "_"];
-    Shuffle "shuffle" "Toggle shuffle" ["s"];
-    Repeat "repeat" "Cycle repeat off/context/track" ["r"];
-    AddToQueue "add_to_queue" "Add the selected track to the queue" ["a"];
-    Remove "remove" "Remove: a queued track (Queue), a track from an own playlist, a playlist from the library (Playlists, asks first)" ["d"];
-    AddToPlaylist "add_to_playlist" "Add the selected (or playing) track to one of your playlists" ["A"];
-    NewPlaylist "new_playlist" "Create a playlist (asks for its name)" ["N"];
-    RenamePlaylist "rename_playlist" "Rename the selected or open own playlist" ["e"];
-    Devices "devices" "Devices: move playback to another device or here, control a Jam" ["c"];
-    Like "like" "Like/unlike the playing track" ["x"];
-    LikeSelected "like_selected" "Like/unlike the selected track, save/unsave an album, follow/unfollow an artist" ["X"];
-    SavePage "save_page" "Save/unsave the open album, follow/unfollow the open artist (else the selected album/artist)" ["S"];
-    NowPlaying "now_playing" "Toggle the now playing view (cover + lyrics)" ["i"];
-    GoAlbum "go_album" "Open the album of the selected (or playing) track" ["ga"];
-    GoArtist "go_artist" "Open the artist of the selected (or playing) track" ["gr"];
-    GoContext "go_context" "Open what's playing (its playlist/album)" ["gp"];
-    Refresh "refresh" "Reload the current page from Spotify" ["R"];
-    TabHome "tab_home" "Home (recently played)" ["1"];
-    TabSearch "tab_search" "Search Spotify (Search tab, typing in the box)" ["2"];
-    TabLiked "tab_liked" "Liked Songs" ["3"];
-    TabPlaylists "tab_playlists" "Playlists" ["4"];
-    TabAlbums "tab_albums" "Albums" ["5"];
-    TabArtists "tab_artists" "Artists" ["6"];
-    TabMadeForYou "tab_made_for_you" "Made For You" ["7"];
-    TabQueue "tab_queue" "Queue" ["8"];
-    Help "help" "Help (this list)" ["?"];
-    Cancel "cancel" "Close view/overlay, leave input, clear filter" ["<Esc>", "q"];
-    Quit "quit" "Quit" ["<C-c>"];
+    "Panes" {
+        FocusLeft "focus_left" "Focus the pane to the left (works in text input too)" ["<C-h>"];
+        FocusDown "focus_down" "Focus the pane below" ["<C-j>"];
+        FocusUp "focus_up" "Focus the pane above" ["<C-k>"];
+        FocusRight "focus_right" "Focus the pane to the right" ["<C-l>"];
+    }
+    "Move" {
+        Down "down" "Move down" ["j", "<Down>"];
+        Up "up" "Move up" ["k", "<Up>"];
+        Top "top" "Go to the top" ["gg", "<Home>"];
+        Bottom "bottom" "Go to the bottom" ["G", "<End>"];
+        HalfPageDown "half_page_down" "Half a page down" ["<C-d>"];
+        HalfPageUp "half_page_up" "Half a page up" ["<C-u>"];
+        PageDown "page_down" "A page down" ["<C-f>", "<PageDown>"];
+        PageUp "page_up" "A page up" ["<C-b>", "<PageUp>"];
+    }
+    "Browse" {
+        Activate "activate" "Open (context) / play (track)" ["<Enter>"];
+        Open "open" "Open (on a track: its album), focus stays in the pane" ["l", "<Right>"];
+        Back "back" "Back (page history); never leaves the pane" ["h", "<BS>", "<Left>"];
+        Search "search" "Search the focused list (Search tab: the search box)" ["/", "f"];
+        NowPlaying "now_playing" "Toggle the now playing view (cover + lyrics)" ["i"];
+        GoAlbum "go_album" "Open the album of the selected (or playing) track" ["ga"];
+        GoArtist "go_artist" "Open the artist of the selected (or playing) track" ["gr"];
+        GoContext "go_context" "Open what's playing (its playlist/album)" ["gp"];
+        Refresh "refresh" "Reload the current page from Spotify" ["R"];
+    }
+    "Tabs" {
+        TabHome "tab_home" "Home (recently played)" ["1"];
+        TabSearch "tab_search" "Search Spotify (Search tab, typing in the box)" ["2"];
+        TabLiked "tab_liked" "Liked Songs" ["3"];
+        TabPlaylists "tab_playlists" "Playlists" ["4"];
+        TabAlbums "tab_albums" "Albums" ["5"];
+        TabArtists "tab_artists" "Artists" ["6"];
+        TabMadeForYou "tab_made_for_you" "Made For You" ["7"];
+        TabQueue "tab_queue" "Queue" ["8"];
+    }
+    "Playback" {
+        PlaySelected "play_selected" "Play the selected item directly (also playlists/albums)" ["P"];
+        PlayPause "play_pause" "Play/pause" ["<Space>"];
+        Next "next" "Next track" ["n"];
+        Previous "previous" "Previous track" ["p"];
+        SeekBack "seek_back" "Seek back 5 s" ["<lt>", ","];
+        SeekForward "seek_forward" "Seek forward 5 s" [">", "."];
+        VolumeUp "volume_up" "Volume up" ["+", "="];
+        VolumeDown "volume_down" "Volume down" ["-", "_"];
+        Shuffle "shuffle" "Toggle shuffle" ["s"];
+        Repeat "repeat" "Cycle repeat off/context/track" ["r"];
+        AddToQueue "add_to_queue" "Add the selected track to the queue" ["a"];
+        Devices "devices" "Devices: move playback to another device or here, control a Jam" ["c"];
+    }
+    "Library" {
+        Like "like" "Like/unlike the playing track" ["x"];
+        LikeSelected "like_selected" "Like/unlike the selected track, save/unsave an album, follow/unfollow an artist" ["X"];
+        SavePage "save_page" "Save/unsave the open album, follow/unfollow the open artist (else the selected album/artist)" ["S"];
+        AddToPlaylist "add_to_playlist" "Add the selected (or playing) track to one of your playlists" ["A"];
+        Remove "remove" "Remove: a queued track (Queue), a track from an own playlist, a playlist from the library (Playlists, asks first)" ["d"];
+        NewPlaylist "new_playlist" "Create a playlist (asks for its name)" ["N"];
+        RenamePlaylist "rename_playlist" "Rename the selected or open own playlist" ["e"];
+    }
+    "General" {
+        Help "help" "Help (this list)" ["?"];
+        Cancel "cancel" "Close view/overlay, leave input, clear filter" ["<Esc>", "q"];
+        Quit "quit" "Quit" ["<C-c>"];
+    }
 }
 
 /// Old `[keys]` names, still accepted: their keys are added to the action's (default or
