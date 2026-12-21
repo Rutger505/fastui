@@ -131,8 +131,16 @@ fn draw_nav(f: &mut Frame, app: &App, area: Rect) {
 fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Pane::Library;
     let b = block(" Library ", focused);
-    let inner = b.inner(area);
+    let mut inner = b.inner(area);
     f.render_widget(b, area);
+    let view = app.library_view();
+    if let Some(filter) = &app.lib_filter
+        && inner.height > 1
+    {
+        inner.height -= 1;
+        let editing = app.input == Some(Input::LibraryFilter);
+        draw_filter_line(f.buffer_mut(), inner, inner.bottom(), filter, editing, view.len());
+    }
     let h = inner.height as usize;
     if h == 0 {
         return;
@@ -149,16 +157,15 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let playing = app.ctl.as_ref().and_then(|c| c.queue.context()).map(|c| c.context.clone());
     let lib = app.library();
-    let total = 1 + lib.len();
     let buf = f.buffer_mut();
-    for (row, i) in (app.lib_offset..total).take(h).enumerate() {
+    for (row, (pos, &i)) in view.iter().enumerate().skip(app.lib_offset).take(h).enumerate() {
         let y = inner.y + row as u16;
         let (ctx, name) = if i == 0 {
             (ContextRef::Liked, "♥ Liked Songs".to_string())
         } else {
             (ContextRef::Playlist(lib[i - 1].id.clone()), lib[i - 1].name.clone())
         };
-        if focused && i == app.lib_sel {
+        if focused && pos == app.lib_sel {
             buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::default().bg(SEL_FOCUSED));
         }
         let style = if open.as_ref() == Some(&ctx) { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
@@ -166,7 +173,9 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
         put(buf, inner.x, y, mark, 1, Style::default().fg(ACCENT));
         put(buf, inner.x + 1, y, &name, inner.width.saturating_sub(1), style);
     }
-    if lib.is_empty() {
+    if view.is_empty() {
+        put(buf, inner.x + 1, inner.y, "no matches", inner.width.saturating_sub(1), Style::default().fg(DIM));
+    } else if lib.is_empty() {
         let msg = if app.loading.contains(&DataKey::Playlists) {
             "loading playlists…".to_string()
         } else if let Some(e) = app.errors.get(&DataKey::Playlists) {
@@ -233,16 +242,8 @@ fn draw_main(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect) {
     // Filter line.
     if let Some(filter) = &page.filter {
         list.height = list.height.saturating_sub(1);
-        let y = list.bottom();
         let editing = app.input == Some(Input::Filter);
-        let buf = f.buffer_mut();
-        let x = put(buf, list.x + 1, y, "filter: ", 8, Style::default().fg(ACCENT));
-        let end = put(buf, x, y, filter, list.width.saturating_sub(12), Style::default());
-        if editing {
-            put(buf, end, y, "█", 1, Style::default().fg(ACCENT));
-        }
-        let n = format!("{} match{}", page.view.len(), if page.view.len() == 1 { "" } else { "es" });
-        put_right(buf, list.right().saturating_sub(1), y, &n, Style::default().fg(DIM));
+        draw_filter_line(f.buffer_mut(), list, list.bottom(), filter, editing, page.view.len());
     }
     if page.view.is_empty() {
         let (msg, style) = if let Some(e) = &error {
@@ -267,9 +268,27 @@ fn draw_main(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect) {
     draw_list(f, app, img, list, focused, inner.bottom());
 }
 
+fn draw_filter_line(buf: &mut Buffer, area: Rect, y: u16, filter: &str, editing: bool, matches: usize) {
+    let x = put(buf, area.x + 1, y, "filter: ", 8, Style::default().fg(ACCENT));
+    let end = put(buf, x, y, filter, area.width.saturating_sub(12), Style::default());
+    if editing {
+        put(buf, end, y, "█", 1, Style::default().fg(ACCENT));
+    }
+    let n = format!("{matches} match{}", if matches == 1 { "" } else { "es" });
+    if end + 3 + n.chars().count() as u16 <= area.right() {
+        put_right(buf, area.right().saturating_sub(1), y, &n, Style::default().fg(DIM));
+    }
+}
+
 fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused: bool, pos_y: u16) {
     let first = app.top_mut().scroll_into_view(area.height);
-    let app = &*app;
+    let missing = draw_rows(f, app, img, area, focused, pos_y, first);
+    app.want_mosaics(missing);
+}
+
+/// Draws the visible rows; returns the playlists among them whose mosaic isn't known yet.
+fn draw_rows(f: &mut Frame, app: &App, img: &mut Images, area: Rect, focused: bool, pos_y: u16, first: usize) -> Vec<String> {
+    let mut missing = Vec::new();
     let page = app.top();
     let playing_track = app.current_track();
     let playing_id = playing_track.as_ref().map(|t| t.id.as_str());
@@ -299,7 +318,14 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
                 draw_track_row(f, img, row, track, RowFlags { selected, focused, playing, liked, album: show_album }, *note);
             }
             Item::Context { info, played_at } => {
-                let cover = Cover { url: info.image_url.as_deref(), liked: info.context == ContextRef::Liked };
+                if info.image_url.is_none()
+                    && img.active()
+                    && let ContextRef::Playlist(id) = &info.context
+                    && !app.mosaics.contains_key(id)
+                {
+                    missing.push(id.clone());
+                }
+                let cover = Cover { url: app.context_cover(info), liked: info.context == ContextRef::Liked };
                 let text = draw_row_base(f, img, row, cover, selected, focused);
                 let buf = f.buffer_mut();
                 let age = played_at.map(format_age);
@@ -322,6 +348,7 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
             put_right(buf, area.right().saturating_sub(1), pos_y, &format!(" {pos} "), Style::default().fg(FAINT));
         }
     }
+    missing
 }
 
 struct Cover<'a> {
@@ -658,7 +685,7 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
     } else if let Some(mode) = app.input {
         let hint = match mode {
             Input::Search => "typing: Enter search · Esc/↓ results · Ctrl+h/j/k/l move focus",
-            Input::Filter => "filter: Enter keep · Esc clear",
+            Input::Filter | Input::LibraryFilter => "filter: Enter keep · Esc clear",
         };
         put(buf, area.x + 1, area.y, hint, w, Style::default().fg(DIM));
     } else if let Some(e) = &app.connect_error {
