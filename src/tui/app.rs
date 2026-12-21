@@ -11,6 +11,7 @@ use ratatui_image::protocol::Protocol;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
+use super::edit::{self, Edit, Editor, Removal, Toggle};
 use super::focus::{self, Dir, Pane};
 use super::images::ImgKey;
 use super::keys::{Action, Chord, Code, Feed, Keymap};
@@ -18,7 +19,7 @@ use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, T
 use crate::connect;
 use crate::controller::Controller;
 use crate::covers::mosaic_url;
-use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
+use crate::models::{Album, Artist, ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::mpris;
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
@@ -46,6 +47,10 @@ pub enum Msg {
     PlayFailed(String),
     Lyrics { track_id: String, result: Result<Option<Lyrics>, String> },
     LikeDone { track: Track, liked: bool, result: Result<(), String> },
+    /// A playlist edit ran (`edit::Editor`).
+    Edited { edit: Edit, result: Result<(), String> },
+    /// Which playlists of the add-to-playlist picker already have the track.
+    Containing { track_id: String, result: Result<Vec<String>, String> },
     Connected(Result<String, String>),
     Remote(RemoteMsg),
     /// A Spotify Connect request/event for the local player.
@@ -107,6 +112,23 @@ impl PickerEntry {
             _ => self == other,
         }
     }
+}
+
+/// The add-to-playlist popup (`A`): the editable playlists for one track.
+pub struct PlaylistPicker {
+    pub track: Track,
+    pub playlists: Vec<Playlist>,
+    pub sel: usize,
+    /// Ids of the playlists that already have the track; None while checking.
+    pub containing: Option<HashSet<String>>,
+}
+
+/// One-line prompt in the status line.
+pub enum Prompt {
+    /// Playlist name: a new playlist, or a new name for `rename`.
+    Name { text: String, rename: Option<Playlist> },
+    /// y runs the edit, any other key cancels.
+    Confirm(Edit),
 }
 
 pub enum LyricsState {
@@ -194,6 +216,9 @@ pub struct App {
     pub remote: Remote,
     pub(crate) commander: Option<Commander>,
     pub picker: Option<Picker>,
+    pub(crate) editor: Option<Editor>,
+    pub playlist_picker: Option<PlaylistPicker>,
+    pub prompt: Option<Prompt>,
     /// One jam_get at a time; a cause that came up meanwhile reads again after it.
     jam_reading: bool,
     jam_reread: Option<String>,
@@ -252,6 +277,9 @@ impl App {
             remote: Remote::from_env(),
             commander: None,
             picker: None,
+            editor: None,
+            playlist_picker: None,
+            prompt: None,
             jam_reading: false,
             jam_reread: None,
             jam_read_failed: false,
@@ -293,6 +321,7 @@ impl App {
         remote::spawn_watch(core.clone(), self.remote_sink());
         remote::spawn_jam_watch(core.clone(), self.remote_sink());
         self.commander = Some(Commander::start(core, self.remote_sink()));
+        self.editor = Some(Editor::start(self.sp.clone(), self.tx.clone()));
         let tx = self.tx.clone();
         tokio::spawn(crate::update::watch::watch_installed(move |c| {
             let _ = tx.send(Msg::UpdateInstalled(c));
@@ -409,6 +438,29 @@ impl App {
         match self.data.get(&DataKey::Playlists) {
             Some(Data::Playlists(p)) => p,
             _ => &[],
+        }
+    }
+
+    pub fn saved_albums(&self) -> Option<&[Album]> {
+        match self.data.get(&DataKey::Albums) {
+            Some(Data::Albums(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn followed_artists(&self) -> Option<&[Artist]> {
+        match self.data.get(&DataKey::Artists) {
+            Some(Data::Artists(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// A saved album or followed artist (false while those lists aren't loaded).
+    pub fn in_library(&self, c: &ContextRef) -> bool {
+        match c {
+            ContextRef::Album(id) => self.saved_albums().is_some_and(|l| l.iter().any(|a| a.id == *id)),
+            ContextRef::Artist(id) => self.followed_artists().is_some_and(|l| l.iter().any(|a| a.id == *id)),
+            _ => false,
         }
     }
 
@@ -549,6 +601,21 @@ impl App {
                     self.notify(e, true);
                 }
             },
+            Msg::Edited { edit, result } => self.on_edited(edit, result),
+            Msg::Containing { track_id, result } => {
+                let Some(p) = self.playlist_picker.as_mut().filter(|p| p.track.id == track_id) else {
+                    debug!("playlists containing {track_id}: picker closed, ignored");
+                    return;
+                };
+                p.containing = Some(match result {
+                    Ok(ids) => ids.into_iter().collect(),
+                    Err(e) => {
+                        warn!("which playlists have {track_id}: {e}");
+                        HashSet::new()
+                    }
+                });
+                self.dirty = true;
+            }
             Msg::Remote(m) => self.on_remote(m),
             Msg::ConnectRequest(req) => self.on_connect_request(*req),
             Msg::Mpris(cmd) => self.on_mpris(cmd),
@@ -1079,12 +1146,20 @@ impl App {
             self.help_key(ch);
             return;
         }
+        if self.prompt.is_some() {
+            self.prompt_key(ch);
+            return;
+        }
         if let Some(mode) = self.input {
             self.input_key(mode, ch);
             return;
         }
         if self.picker.is_some() {
             self.picker_key(ch);
+            return;
+        }
+        if self.playlist_picker.is_some() {
+            self.playlist_picker_key(ch);
             return;
         }
         match self.keymap.feed(ch) {
@@ -1191,9 +1266,7 @@ impl App {
                 changed = true;
             }
             Code::Char('w') if ch.ctrl => {
-                let trimmed = text.trim_end().len();
-                let cut = text[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
-                text.truncate(cut);
+                cut_word(text);
                 changed = true;
             }
             Code::Char('u') if ch.ctrl => {
@@ -1267,16 +1340,20 @@ impl App {
             Shuffle => self.control(Control::Shuffle),
             Repeat => self.control(Control::Repeat),
             AddToQueue => self.add_selected_to_queue(),
-            RemoveFromQueue => self.remove_selected_from_queue(),
+            Remove => self.remove_selected(),
+            AddToPlaylist => self.open_playlist_picker(),
+            NewPlaylist => {
+                debug!("new playlist: asking for the name");
+                self.prompt = Some(Prompt::Name { text: String::new(), rename: None });
+            }
+            RenamePlaylist => self.rename_playlist(),
             Devices => self.open_picker(),
             Like => match self.current_track() {
                 Some(t) => self.toggle_like(t),
                 None => self.notify("nothing playing".into(), false),
             },
-            LikeSelected => match self.selected_track() {
-                Some(t) => self.toggle_like(t),
-                None => self.notify("select a track to like".into(), false),
-            },
+            LikeSelected => self.toggle_selected(),
+            SavePage => self.save_page(),
             NowPlaying => self.toggle_now_playing(),
             GoAlbum => self.go_album(),
             GoArtist => self.go_artist(),
@@ -1990,10 +2067,234 @@ impl App {
         }
     }
 
-    fn remove_selected_from_queue(&mut self) {
-        match self.top().selected().cloned() {
-            Some(Item::Track { role: role @ (TrackRole::Queued(_) | TrackRole::RemoteNext(_)), .. }) => self.control(Control::RemoveItem(role)),
-            _ => self.notify("only queued tracks can be removed (Queue page)".into(), false),
+    /// `d`: what it removes depends on the page (`edit::removal`).
+    fn remove_selected(&mut self) {
+        let user = self.username.as_deref();
+        let r = match self.focus {
+            Pane::Library => match self.library_playlist() {
+                Some(p) => edit::drop_playlist(&p, user).map(Removal::Edit),
+                None => Err("select a playlist to remove it".into()),
+            },
+            Pane::Main => {
+                let p = self.top();
+                edit::removal(&p.kind, p.selected(), &p.tracks, self.library(), user)
+            }
+            _ => Err("nothing to remove here".into()),
+        };
+        match r {
+            Ok(Removal::Queue(role)) => self.control(Control::RemoveItem(role)),
+            Ok(Removal::Edit(e)) => self.request(e),
+            Err(e) => {
+                debug!("remove refused: {e}");
+                self.notify(e, false);
+            }
+        }
+    }
+
+    // --- playlist edits ---
+
+    /// The selected Library pane playlist (not Liked Songs).
+    fn library_playlist(&self) -> Option<Playlist> {
+        let i = self.library_selected().filter(|&i| i > 0)?;
+        self.library().get(i - 1).cloned()
+    }
+
+    /// The playlist `e` renames: the selected Library/Playlists tab row, else the open page.
+    fn rename_target(&self) -> Option<Playlist> {
+        let ctx = match self.focus {
+            Pane::Library => return self.library_playlist(),
+            Pane::Main => match (&self.top().kind, self.top().selected()) {
+                (PageKind::Tab(Tab::Playlists), Some(Item::Context { info, .. })) | (PageKind::Context(info), _) => &info.context,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let ContextRef::Playlist(id) = ctx else { return None };
+        self.library().iter().find(|p| p.id == *id).cloned()
+    }
+
+    fn rename_playlist(&mut self) {
+        let Some(p) = self.rename_target() else {
+            self.notify("select or open one of your playlists to rename it".into(), false);
+            return;
+        };
+        match edit::check_rename(&p, self.username.as_deref()) {
+            Ok(()) => {
+                debug!("rename playlist {}: asking for the name", p.id);
+                self.prompt = Some(Prompt::Name { text: p.name.clone(), rename: Some(p) });
+            }
+            Err(e) => {
+                debug!("rename refused: {e}");
+                self.notify(e, false);
+            }
+        }
+    }
+
+    fn open_playlist_picker(&mut self) {
+        let Some(track) = self.target_track() else {
+            self.notify("select or play a track to add it to a playlist".into(), false);
+            return;
+        };
+        if self.username.is_none() {
+            self.notify(edit::NO_USER.into(), false);
+            return;
+        }
+        let playlists = edit::editable(self.library(), self.username.as_deref());
+        if playlists.is_empty() {
+            self.notify("no playlists you can add to: N creates one".into(), false);
+            return;
+        }
+        debug!("add {} to a playlist: {} editable", track.id, playlists.len());
+        if let Some(e) = &self.editor {
+            e.containing(track.id.clone(), playlists.iter().map(|p| p.id.clone()).collect());
+        }
+        self.playlist_picker = Some(PlaylistPicker { track, playlists, sel: 0, containing: None });
+    }
+
+    fn playlist_picker_key(&mut self, ch: Chord) {
+        let Some(p) = &mut self.playlist_picker else { return };
+        let last = p.playlists.len().saturating_sub(1);
+        match self.keymap.lookup(ch) {
+            Some(Action::Down) => p.sel = (p.sel + 1).min(last),
+            Some(Action::Up) => p.sel = p.sel.saturating_sub(1),
+            Some(Action::HalfPageDown | Action::PageDown) => p.sel = (p.sel + 10).min(last),
+            Some(Action::HalfPageUp | Action::PageUp) => p.sel = p.sel.saturating_sub(10),
+            Some(Action::Top) => p.sel = 0,
+            Some(Action::Bottom) => p.sel = last,
+            Some(Action::Activate | Action::Open) => self.pick_playlist(),
+            Some(Action::Cancel | Action::Back | Action::AddToPlaylist) => self.playlist_picker = None,
+            Some(Action::Quit) => self.quit = true,
+            _ => {}
+        }
+    }
+
+    fn pick_playlist(&mut self) {
+        let Some(p) = self.playlist_picker.take() else { return };
+        let Some(pl) = p.playlists.get(p.sel) else { return };
+        if p.containing.as_ref().is_some_and(|c| c.contains(&pl.id)) {
+            debug!("{} is already in playlist {}, not added", p.track.id, pl.id);
+            self.notify(format!("{} is already in {}", p.track.title, pl.name), false);
+            return;
+        }
+        self.submit(Edit::Add { playlist_id: pl.id.clone(), playlist: pl.name.clone(), track_id: p.track.id.clone(), title: p.track.title.clone() });
+    }
+
+    fn prompt_key(&mut self, ch: Chord) {
+        if ch.ctrl && self.keymap.lookup(ch) == Some(Action::Quit) {
+            self.quit = true;
+            return;
+        }
+        match &mut self.prompt {
+            None => {}
+            Some(Prompt::Confirm(_)) => {
+                let Some(Prompt::Confirm(edit)) = self.prompt.take() else { return };
+                if ch == Chord::plain('y') {
+                    self.submit(edit);
+                } else {
+                    debug!("{} cancelled", edit.what());
+                    self.notify("cancelled".into(), false);
+                }
+            }
+            Some(Prompt::Name { text, .. }) => match ch.code {
+                Code::Esc => {
+                    debug!("playlist name prompt cancelled");
+                    self.prompt = None;
+                }
+                Code::Enter => self.submit_name(),
+                Code::Backspace => {
+                    text.pop();
+                }
+                Code::Char('w') if ch.ctrl => cut_word(text),
+                Code::Char('u') if ch.ctrl => text.clear(),
+                Code::Char(c) if !ch.ctrl && !ch.alt => text.push(c),
+                _ => {}
+            },
+        }
+    }
+
+    fn submit_name(&mut self) {
+        let Some(Prompt::Name { text, rename }) = self.prompt.take() else { return };
+        let name = text.trim().to_string();
+        if name.is_empty() {
+            debug!("playlist name prompt: empty name, still asking");
+            self.prompt = Some(Prompt::Name { text, rename });
+            return;
+        }
+        match rename {
+            None => self.submit(Edit::Create { name }),
+            Some(p) if p.name == name => debug!("rename playlist {}: same name, nothing to do", p.id),
+            Some(p) => self.submit(Edit::Rename { playlist_id: p.id, from: p.name, name }),
+        }
+    }
+
+    /// An edit the user asked for: asks y/n first when it needs that.
+    fn request(&mut self, edit: Edit) {
+        if edit.confirm().is_some() {
+            debug!("{}: asking first", edit.what());
+            self.prompt = Some(Prompt::Confirm(edit));
+        } else {
+            self.submit(edit);
+        }
+    }
+
+    fn submit(&mut self, edit: Edit) {
+        let Some(editor) = self.editor.clone() else {
+            warn!("{} not sent: no edit worker (not connected)", edit.what());
+            self.notify(format!("{} failed: not connected", edit.what()), true);
+            return;
+        };
+        self.notify(format!("{}…", edit.what()), false);
+        editor.write(edit);
+    }
+
+    fn on_edited(&mut self, edit: Edit, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.notify(format!("{} failed: {e}", edit.what()), true);
+            return;
+        }
+        self.notify(edit.done(), false);
+        if let Edit::Drop { playlist_id, .. } = &edit
+            && self.stack.iter().any(|p| p.data_key() == Some(DataKey::Playlist(playlist_id.clone())))
+        {
+            debug!("playlist {playlist_id} left the library: its page closes");
+            self.switch_tab(Tab::Playlists);
+        }
+        for key in edit.refresh() {
+            if key == DataKey::Playlists || self.data.contains_key(&key) {
+                self.ensure(key, true);
+            }
+        }
+    }
+
+    /// X: like the selected track, save/follow the selected album/artist (or the page's).
+    fn toggle_selected(&mut self) {
+        if self.focus != Pane::Main {
+            self.notify("select a track, album or artist".into(), false);
+            return;
+        }
+        let page = self.top();
+        let toggle = edit::toggle(&page.kind, page.selected(), self.saved_albums(), self.followed_artists());
+        self.apply_toggle(toggle);
+    }
+
+    /// S: save/follow the open album/artist page, else the selected album/artist row.
+    fn save_page(&mut self) {
+        let page = self.top();
+        let item = if self.focus == Pane::Main { page.selected() } else { None };
+        let toggle = edit::save_page(&page.kind, item, self.saved_albums(), self.followed_artists());
+        self.apply_toggle(toggle);
+    }
+
+    fn apply_toggle(&mut self, toggle: Result<Toggle, String>) {
+        match toggle {
+            Ok(Toggle::Like(t)) => self.toggle_like(t),
+            Ok(Toggle::Edit(e)) => self.request(e),
+            Ok(Toggle::Unknown(key)) => {
+                debug!("X: {} not loaded yet, nothing toggled", key.label());
+                self.notify(format!("{} not loaded yet: try again in a moment", key.label()), false);
+                self.ensure(key, false);
+            }
+            Err(e) => self.notify(e, false),
         }
     }
 
@@ -2011,6 +2312,12 @@ impl App {
             let _ = tx.send(Msg::LikeDone { track, liked, result });
         });
     }
+}
+
+fn cut_word(text: &mut String) {
+    let trimmed = text.trim_end().len();
+    let cut = text[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
+    text.truncate(cut);
 }
 
 fn clamp_move(sel: usize, delta: isize, len: usize) -> usize {

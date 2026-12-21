@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear};
 use ratatui_image::Image;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, Help, Input, LyricsState, PickerEntry};
+use super::app::{App, Help, Input, LyricsState, PickerEntry, Prompt};
 use super::focus::Pane;
 use super::images::Images;
 use super::keys::{Action, format_keys};
@@ -52,6 +52,9 @@ pub fn draw(f: &mut Frame, app: &mut App, img: &mut Images) {
     draw_status(f, app, img, status);
     if app.picker.is_some() {
         draw_picker(f, app, area);
+    }
+    if app.playlist_picker.is_some() {
+        draw_playlist_picker(f, app, area);
     }
     if let Some(help) = &app.help {
         draw_help(f, app, help, area);
@@ -213,7 +216,8 @@ fn draw_main(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect) {
         right.push(Span::styled(" error ", Style::default().fg(ERROR)));
     }
     let back = if app.stack.len() > 1 { "‹ " } else { "" };
-    let b = block(format!(" {back}{} ", page.title()), focused).title_top(Line::from(right).alignment(Alignment::Right));
+    let saved = if matches!(&page.kind, PageKind::Context(i) if app.in_library(&i.context)) { " ♥" } else { "" };
+    let b = block(format!(" {back}{}{saved} ", page.title()), focused).title_top(Line::from(right).alignment(Alignment::Right));
     let inner = b.inner(area);
     f.render_widget(b, area);
     if page.kind == PageKind::NowPlaying {
@@ -294,6 +298,7 @@ fn draw_rows(f: &mut Frame, app: &App, img: &mut Images, area: Rect, focused: bo
     let playing_id = playing_track.as_ref().map(|t| t.id.as_str());
     // Every row there is liked: no hearts.
     let show_liked = page.kind != PageKind::Tab(Tab::Liked);
+    let show_saved = !matches!(page.kind, PageKind::Tab(Tab::Albums | Tab::Artists));
     // Album pages: every row has the same album.
     let show_album = !matches!(&page.kind, PageKind::Context(i) if matches!(i.context, ContextRef::Album(_)));
     let mut y = area.y;
@@ -334,7 +339,11 @@ fn draw_rows(f: &mut Frame, app: &App, img: &mut Images, area: Rect, focused: bo
                     None => text.right(),
                 };
                 let w = right.saturating_sub(text.x);
-                put(buf, text.x, y, &info.title, w, Style::default().add_modifier(Modifier::BOLD));
+                let saved = show_saved && app.in_library(&info.context);
+                let end = put(buf, text.x, y, &info.title, w.saturating_sub(if saved { 2 } else { 0 }), Style::default().add_modifier(Modifier::BOLD));
+                if saved {
+                    put(buf, end + 1, y, "♥", 1, Style::default().fg(ACCENT));
+                }
                 put(buf, text.x, y + 1, &info.subtitle, w, Style::default().fg(DIM));
             }
         }
@@ -661,10 +670,45 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn draw_playlist_picker(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.playlist_picker else { return };
+    let w = area.width.saturating_sub(8).min(72);
+    let h = (p.playlists.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let rect = Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
+    f.render_widget(Clear, rect);
+    let b = block(format!(" Add {} to (Enter add · Esc close) ", fit(&p.track.title, w.saturating_sub(30) as usize)), true);
+    let inner = b.inner(rect);
+    f.render_widget(b, rect);
+    let buf = f.buffer_mut();
+    let tw = inner.width.saturating_sub(2);
+    let rows = inner.height.saturating_sub(1) as usize;
+    let first = (p.sel + 1).saturating_sub(rows);
+    for (i, pl) in p.playlists.iter().enumerate().skip(first).take(rows) {
+        let y = inner.y + (i - first) as u16;
+        let has = p.containing.as_ref().is_some_and(|c| c.contains(&pl.id));
+        let mut style = if has { Style::default().fg(FAINT) } else { Style::default() };
+        if i == p.sel {
+            style = style.bg(SEL_FOCUSED);
+            buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::default().bg(SEL_FOCUSED));
+        }
+        let x = put(buf, inner.x + 1, y, if has { "✓ " } else { "  " }, 2, Style::default().fg(ACCENT));
+        let text = if has { format!("{} · has it", pl.name) } else { pl.name.clone() };
+        put(buf, x, y, &text, tw.saturating_sub(2), style);
+    }
+    if p.containing.is_none() {
+        put(buf, inner.x + 1, inner.bottom().saturating_sub(1), "checking which have it…", tw, Style::default().fg(DIM));
+    }
+}
+
 // --- status line, help ---
 
 fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
     let buf = f.buffer_mut();
+    if let Some(prompt) = &app.prompt {
+        let w = area.width.saturating_sub(2);
+        put(buf, area.x + 1, area.y, &prompt_line(prompt, w as usize), w, Style::default().fg(ACCENT));
+        return;
+    }
     let mut right = String::from("? help");
     if let Some(u) = &app.username {
         right.push_str(&format!(" · {u}"));
@@ -691,6 +735,46 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
     } else if let Some(e) = &app.connect_error {
         put(buf, area.x + 1, area.y, &format!("offline: {e}"), w, Style::default().fg(ERROR));
     }
+}
+
+/// The prompt in `width` columns: the end of what's typed (with the cursor) and y/n stay
+/// visible; the key hint goes first, then the label is cut.
+fn prompt_line(prompt: &Prompt, width: usize) -> String {
+    let (label, typed, hint) = match prompt {
+        Prompt::Name { text, rename: None } => ("New playlist: ".to_string(), format!("{text}█"), "   Enter create · Esc cancel"),
+        Prompt::Name { text, rename: Some(p) } => (format!("Rename {}: ", p.name), format!("{text}█"), "   Enter rename · Esc cancel"),
+        Prompt::Confirm(edit) => (edit.confirm().unwrap_or_default(), " y/n".to_string(), ""),
+    };
+    let (lw, tw) = (label.width(), typed.width());
+    if lw + tw + hint.width() <= width {
+        return format!("{label}{typed}{hint}");
+    }
+    if lw + tw <= width {
+        return format!("{label}{typed}");
+    }
+    let label = fit(&label, width.saturating_sub(tw).max(width / 2));
+    format!("{label}{}", fit_end(&typed, width.saturating_sub(label.width())))
+}
+
+/// Like `fit`, but keeps the end: "…" + the last columns.
+fn fit_end(s: &str, width: usize) -> String {
+    if s.width() <= width {
+        return s.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut tail = Vec::new();
+    let mut w = 0;
+    for c in s.chars().rev() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > width - 1 {
+            break;
+        }
+        tail.push(c);
+        w += cw;
+    }
+    std::iter::once('…').chain(tail.into_iter().rev()).collect()
 }
 
 pub fn help_lines(app: &App) -> Vec<(String, &'static str)> {

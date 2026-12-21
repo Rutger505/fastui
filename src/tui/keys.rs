@@ -262,10 +262,14 @@ actions! {
     Shuffle "shuffle" "Toggle shuffle" ["s"];
     Repeat "repeat" "Cycle repeat off/context/track" ["r"];
     AddToQueue "add_to_queue" "Add the selected track to the queue" ["a"];
-    RemoveFromQueue "remove_from_queue" "Remove the selected track from the queue (Queue page)" ["d"];
+    Remove "remove" "Remove: a queued track (Queue), a track from an own playlist, a playlist from the library (Playlists, asks first)" ["d"];
+    AddToPlaylist "add_to_playlist" "Add the selected (or playing) track to one of your playlists" ["A"];
+    NewPlaylist "new_playlist" "Create a playlist (asks for its name)" ["N"];
+    RenamePlaylist "rename_playlist" "Rename the selected or open own playlist" ["e"];
     Devices "devices" "Devices: move playback to another device or here, control a Jam" ["c"];
     Like "like" "Like/unlike the playing track" ["x"];
-    LikeSelected "like_selected" "Like/unlike the selected track" ["X"];
+    LikeSelected "like_selected" "Like/unlike the selected track, save/unsave an album, follow/unfollow an artist" ["X"];
+    SavePage "save_page" "Save/unsave the open album, follow/unfollow the open artist (else the selected album/artist)" ["S"];
     NowPlaying "now_playing" "Toggle the now playing view (cover + lyrics)" ["i"];
     GoAlbum "go_album" "Open the album of the selected (or playing) track" ["ga"];
     GoArtist "go_artist" "Open the artist of the selected (or playing) track" ["gr"];
@@ -286,7 +290,7 @@ actions! {
 
 /// Old `[keys]` names, still accepted: their keys are added to the action's (default or
 /// configured) keys instead of replacing them, so an old config keeps the new default too.
-const ALIASES: &[(&str, Action)] = &[("filter", Action::Search)];
+const ALIASES: &[(&str, Action)] = &[("filter", Action::Search), ("remove_from_queue", Action::Remove)];
 
 /// Result of feeding one chord to the keymap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,6 +494,15 @@ mod tests {
         assert_eq!(km.feed(Chord::plain('/')), Feed::Unbound);
         assert_eq!(km.feed(Chord::plain('S')), Feed::Action(Action::Search));
         assert_eq!(km.feed(Chord::plain('F')), Feed::Action(Action::Search));
+    }
+
+    #[test]
+    fn old_remove_from_queue_name_adds_keys_to_remove() {
+        let mut o = BTreeMap::new();
+        o.insert("remove_from_queue".to_string(), vec!["D".to_string()]);
+        let mut km = Keymap::with_overrides(&o).unwrap();
+        assert_eq!(km.feed(Chord::plain('D')), Feed::Action(Action::Remove));
+        assert_eq!(km.feed(Chord::plain('d')), Feed::Action(Action::Remove));
     }
 
     #[test]
