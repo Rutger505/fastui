@@ -1014,7 +1014,8 @@ impl App {
             Some(Action::Up) => self.help = Some(scroll.saturating_sub(1)),
             Some(Action::HalfPageDown | Action::PageDown) => self.help = Some(scroll + 10),
             Some(Action::HalfPageUp | Action::PageUp) => self.help = Some(scroll.saturating_sub(10)),
-            Some(Action::Help | Action::Cancel | Action::Quit | Action::Back) => self.help = None,
+            Some(Action::Help | Action::Cancel | Action::Back) => self.help = None,
+            Some(Action::Quit) => self.quit = true,
             Some(a @ (Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight)) => {
                 self.help = None;
                 self.act(a);
@@ -1173,7 +1174,9 @@ impl App {
             TabQueue => self.switch_tab(Tab::Queue),
             Help => self.help = Some(0),
             Cancel => {
-                if self.focus == Pane::Main && self.top().filter.is_some() {
+                if self.top().kind == PageKind::NowPlaying {
+                    self.toggle_now_playing();
+                } else if self.focus == Pane::Main && self.top().filter.is_some() {
                     let p = self.top_mut();
                     p.filter = None;
                     p.refilter();
@@ -1715,7 +1718,8 @@ impl App {
                     self.pick(e);
                 }
             }
-            Some(Action::Cancel | Action::Back | Action::Devices | Action::Quit) => self.picker = None,
+            Some(Action::Cancel | Action::Back | Action::Devices) => self.picker = None,
+            Some(Action::Quit) => self.quit = true,
             _ => {}
         }
     }

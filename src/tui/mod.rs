@@ -299,6 +299,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn q_closes_views_and_only_ctrl_c_quits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _images, _rx) = test_app(dir.path());
+        let depth = app.stack.len();
+        app.on_key(key('q'));
+        assert!(!app.quit);
+        assert_eq!(app.stack.len(), depth);
+
+        app.on_key(key('i'));
+        assert_eq!(app.top().kind, pages::PageKind::NowPlaying);
+        app.on_key(key('q'));
+        assert_ne!(app.top().kind, pages::PageKind::NowPlaying);
+        assert_eq!(app.stack.len(), depth);
+
+        app.on_key(key('?'));
+        assert!(app.help.is_some());
+        app.on_key(key('q'));
+        assert!(app.help.is_none());
+        assert!(!app.quit);
+
+        app.on_key(key('?'));
+        app.on_key(ctrl('c'));
+        assert!(app.quit);
+    }
+
+    #[tokio::test]
     async fn installed_update_asks_for_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut images, _rx) = test_app(dir.path());
