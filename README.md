@@ -102,8 +102,7 @@ plays: only the keys move. The bar says `⇄ switching to <device>…` until the
 device (or fastui loaded the incoming state); playback keys wait meanwhile. Refused, device gone or
 not there within 8 s: the error is shown and the keys go back to what's really active. Not
 possible: while in somebody else's Jam, or to/from fastui with `[connect] enabled = false`. The order
-of a shuffled context isn't part of a transfer: the receiver shuffles again. From fastui/Fastify
-only the published 80 next tracks of a context come along (core: Rutger505/fastify#25).
+of a shuffled context isn't part of a transfer: the receiver shuffles again.
 
 Indicator: the bar title says `⇄ on <device>` / `⇄ on Jam · <host> on <device>` while remote,
 `on this computer · <device> playing (c to control)` while local and another device plays.
