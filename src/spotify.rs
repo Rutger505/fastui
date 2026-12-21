@@ -424,6 +424,69 @@ impl Spotify {
         Ok(())
     }
 
+    pub async fn playlist_add(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        self.core
+            .clone()
+            .playlist_add(playlist_id.to_string(), vec![track_id.to_string()])
+            .await
+            .with_context(|| format!("add {track_id} to playlist {playlist_id}"))?;
+        info!("added {track_id} to playlist {playlist_id}");
+        Ok(())
+    }
+
+    /// Removes one row: the `occurrence`-th copy (0-based) of the track.
+    pub async fn playlist_remove(&self, playlist_id: &str, track_id: &str, occurrence: u32) -> Result<()> {
+        self.core
+            .clone()
+            .playlist_remove(playlist_id.to_string(), track_id.to_string(), occurrence)
+            .await
+            .with_context(|| format!("remove {track_id} from playlist {playlist_id}"))?;
+        info!("removed {track_id} (copy {occurrence}) from playlist {playlist_id}");
+        Ok(())
+    }
+
+    pub async fn playlist_create(&self, name: &str) -> Result<String> {
+        let id = self.core.clone().playlist_create(name.to_string()).await.with_context(|| format!("create playlist {name:?}"))?;
+        info!("created playlist {id} {name:?}");
+        Ok(id)
+    }
+
+    pub async fn playlist_rename(&self, playlist_id: &str, name: &str) -> Result<()> {
+        self.core
+            .clone()
+            .playlist_rename(playlist_id.to_string(), name.to_string())
+            .await
+            .with_context(|| format!("rename playlist {playlist_id}"))?;
+        info!("renamed playlist {playlist_id} to {name:?}");
+        Ok(())
+    }
+
+    /// Delete an own playlist, unfollow someone else's. Returns whether it was own.
+    pub async fn remove_playlist_from_library(&self, playlist_id: &str) -> Result<bool> {
+        let own = self
+            .core
+            .clone()
+            .remove_from_library(playlist_id.to_string())
+            .await
+            .with_context(|| format!("remove playlist {playlist_id} from the library"))?;
+        info!("{} playlist {playlist_id}", if own { "deleted" } else { "unfollowed" });
+        Ok(own)
+    }
+
+    /// Which of these playlists contain the track, fresh from the server.
+    pub async fn playlists_containing(&self, playlist_ids: Vec<String>, track_id: &str) -> Result<Vec<String>> {
+        let n = playlist_ids.len();
+        let t = Instant::now();
+        let ids = self
+            .core
+            .clone()
+            .playlists_containing(playlist_ids, track_id.to_string())
+            .await
+            .with_context(|| format!("playlists containing {track_id}"))?;
+        debug!("{track_id} is in {} of {n} playlists ({} ms)", ids.len(), t.elapsed().as_millis());
+        Ok(ids)
+    }
+
     /// Lyrics (word/line synced when available); None when no provider has them. The core
     /// caches per track on disk, so a hit needs no session.
     pub async fn lyrics(&self, track_id: &str) -> Result<Option<Lyrics>> {

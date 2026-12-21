@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear};
 use ratatui_image::Image;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, Input, LyricsState, PickerEntry};
+use super::app::{App, Input, LyricsState, PickerEntry, Prompt};
 use super::focus::Pane;
 use super::images::Images;
 use super::keys::{Action, format_keys};
@@ -52,6 +52,9 @@ pub fn draw(f: &mut Frame, app: &mut App, img: &mut Images) {
     draw_status(f, app, img, status);
     if app.picker.is_some() {
         draw_picker(f, app, area);
+    }
+    if app.playlist_picker.is_some() {
+        draw_playlist_picker(f, app, area);
     }
     if let Some(scroll) = app.help {
         draw_help(f, app, scroll, area);
@@ -661,6 +664,36 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+fn draw_playlist_picker(f: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.playlist_picker else { return };
+    let w = area.width.saturating_sub(8).min(72);
+    let h = (p.playlists.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let rect = Rect::new(area.x + (area.width.saturating_sub(w)) / 2, area.y + (area.height.saturating_sub(h)) / 2, w, h);
+    f.render_widget(Clear, rect);
+    let b = block(format!(" Add {} to (Enter add · Esc close) ", fit(&p.track.title, w.saturating_sub(30) as usize)), true);
+    let inner = b.inner(rect);
+    f.render_widget(b, rect);
+    let buf = f.buffer_mut();
+    let tw = inner.width.saturating_sub(2);
+    let rows = inner.height.saturating_sub(1) as usize;
+    let first = (p.sel + 1).saturating_sub(rows);
+    for (i, pl) in p.playlists.iter().enumerate().skip(first).take(rows) {
+        let y = inner.y + (i - first) as u16;
+        let has = p.containing.as_ref().is_some_and(|c| c.contains(&pl.id));
+        let mut style = if has { Style::default().fg(FAINT) } else { Style::default() };
+        if i == p.sel {
+            style = style.bg(SEL_FOCUSED);
+            buf.set_style(Rect::new(inner.x, y, inner.width, 1), Style::default().bg(SEL_FOCUSED));
+        }
+        let x = put(buf, inner.x + 1, y, if has { "✓ " } else { "  " }, 2, Style::default().fg(ACCENT));
+        let text = if has { format!("{} · has it", pl.name) } else { pl.name.clone() };
+        put(buf, x, y, &text, tw.saturating_sub(2), style);
+    }
+    if p.containing.is_none() {
+        put(buf, inner.x + 1, inner.bottom().saturating_sub(1), "checking which have it…", tw, Style::default().fg(DIM));
+    }
+}
+
 // --- status line, help ---
 
 fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
@@ -678,7 +711,14 @@ fn draw_status(f: &mut Frame, app: &App, img: &Images, area: Rect) {
     }
     let w = rx.saturating_sub(area.x + 2);
     let pending = app.keymap.pending();
-    if let Some(n) = &app.notice {
+    if let Some(prompt) = &app.prompt {
+        let text = match prompt {
+            Prompt::Name { text, rename: None } => format!("New playlist: {text}█   Enter create · Esc cancel"),
+            Prompt::Name { text, rename: Some(p) } => format!("Rename {}: {text}█   Enter rename · Esc cancel", p.name),
+            Prompt::Confirm(edit) => format!("{} y/n", edit.confirm().unwrap_or_default()),
+        };
+        put(buf, area.x + 1, area.y, &text, w, Style::default().fg(ACCENT));
+    } else if let Some(n) = &app.notice {
         put(buf, area.x + 1, area.y, &n.text, w, Style::default().fg(if n.error { ERROR } else { Color::Gray }));
     } else if !pending.is_empty() {
         put(buf, area.x + 1, area.y, &format!("{}…", format_keys(pending)), w, Style::default().fg(Color::Gray));

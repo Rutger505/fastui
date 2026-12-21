@@ -68,7 +68,14 @@ while typing in the search box; Escape is never needed for that.
   `<C-u>` the line
 - Playback: `Space` play/pause, `n` next, `p` previous, `<`/`,` and `>`/`.` seek 5 s,
   `+`/`=` and `-`/`_` volume, `s` shuffle, `r` repeat off/all/one
-- `a`: add the selected track to the queue; `d`: remove it (Queue tab)
+- `a`: add the selected track to the queue
+- `d`: remove: a queued track (Queue tab), the selected track from an own or collaborative
+  playlist (its page), or the selected playlist from the library (Playlists tab or the Library
+  pane: deletes your own, unfollows others'; asks y/n first)
+- `A`: add the selected (else playing) track to one of your own or collaborative playlists
+  (picker; ✓ marks the ones that already have it)
+- `N`: new playlist (type its name, Enter creates, Esc cancels); `e`: rename the selected or
+  open own playlist
 - `c`: devices: move playback to another device or here, leave a Jam
 - `x`: like/unlike the playing track; `X`: the selected track
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
@@ -77,7 +84,7 @@ while typing in the search box; Escape is never needed for that.
 ## Remote control (Connect, Jam)
 
 fastui follows the account's Connect cluster (its own receiver, see "Spotify Connect", is left
-out). The playback keys (Space, `n`/`p`, seek, `s`, `r`, volume, `a`/`d`, Enter/`P` on
+out). The playback keys (Space, `n`/`p`, seek, `s`, `r`, volume, `a`, `d` in the Queue, Enter/`P` on
 tracks and contexts) go to one target:
 
 - **Local** (default): fastui's own player, as before.
@@ -187,8 +194,8 @@ focus_left = ["<C-h>", "H"]
 
 Action names: `?` in the TUI lists them with their keys (also `Action` in `src/tui/keys.rs`).
 A key taken by an override is removed from the action that had it. `search` is the local
-search (`/`); global search is `tab_search` (`2`). The old name `filter` still works: its keys
-are added to `search`'s.
+search (`/`); global search is `tab_search` (`2`). Old names still work, their keys are added
+to the new action's: `filter` (now `search`), `remove_from_queue` (now `remove`).
 
 ## Spotify Connect
 

@@ -1,12 +1,14 @@
 //! The TUI: `fastui` without arguments.
 //!
 //! - `app`: state, keys → actions, loading (cache snapshot first, network refresh after).
+//! - `edit`: playlist edits (add/remove tracks, create/rename/delete) + their write worker.
 //! - `pages`: page stack items (tabs, playlist/album/artist pages, queue) + selection/scroll.
 //! - `ui`: drawing; `images`: cover cache (download/decode/encode off the UI thread).
 //! - `keys`: vim-style keymap + `[keys]` config; `focus`: spatial Ctrl+h/j/k/l pane moves.
 //! - `term`: terminal setup/restore, alsa/stderr silencing.
 
 pub mod app;
+pub mod edit;
 pub mod focus;
 pub mod images;
 pub mod keys;
@@ -731,5 +733,170 @@ mod tests {
         assert_eq!(app.context_cover(&info(Some("uploaded"))), Some("uploaded"));
         app.on_msg(Msg::Mosaic { playlist_id: "p1".into(), url: Some("e".into()), source: "network" }, &mut images);
         assert_eq!(app.context_cover(&info(None)), Some("e"));
+    }
+
+    fn edit_app(dir: &std::path::Path) -> (App, Images, mpsc::UnboundedReceiver<Msg>, mpsc::UnboundedReceiver<edit::Job>) {
+        let (mut app, images, rx) = test_app(dir);
+        let (editor, jobs) = edit::Editor::capture();
+        app.editor = Some(editor);
+        app.username = Some("me".into());
+        let theirs = crate::models::Playlist { owner: "sam".into(), ..playlist("p2", "Their Mix") };
+        let shared = crate::models::Playlist { owner: "sam".into(), collaborative: true, ..playlist("p3", "Shared") };
+        app.data.insert(DataKey::Playlists, Data::Playlists(vec![playlist("p1", "Nu Metal"), theirs, shared]));
+        app.data.insert(DataKey::Playlist("p1".into()), Data::Tracks(vec![track("t1", "Change"), track("t2", "Digital Bath"), track("t1", "Change")]));
+        (app, images, rx, jobs)
+    }
+
+    fn written(jobs: &mut mpsc::UnboundedReceiver<edit::Job>) -> edit::Edit {
+        match jobs.try_recv() {
+            Ok(edit::Job::Write(e)) => e,
+            j => panic!("no write: {j:?}"),
+        }
+    }
+
+    fn open_nu_metal(app: &mut App) {
+        app.on_key(key('4'));
+        app.on_key(enter());
+        assert!(matches!(&app.top().kind, pages::PageKind::Context(i) if i.title == "Nu Metal"));
+    }
+
+    #[tokio::test]
+    async fn add_to_playlist_picker_lists_editable_playlists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        open_nu_metal(&mut app);
+        app.on_key(key('A'));
+        match jobs.try_recv() {
+            Ok(edit::Job::Containing { track_id, playlist_ids }) => assert_eq!((track_id.as_str(), playlist_ids), ("t1", vec!["p1".to_string(), "p3".into()])),
+            j => panic!("{j:?}"),
+        }
+        let names: Vec<_> = app.playlist_picker.as_ref().unwrap().playlists.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Nu Metal", "Shared"], "own and collaborative only");
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("Add Change to (Enter add · Esc close)") && s.contains("checking which have it"), "{s}");
+
+        app.on_msg(Msg::Containing { track_id: "t1".into(), result: Ok(vec!["p1".into()]) }, &mut images);
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("✓ Nu Metal · has it"));
+        app.on_key(enter());
+        assert!(app.playlist_picker.is_none());
+        assert!(jobs.try_recv().is_err(), "already there: nothing written");
+        assert!(app.notice.as_ref().unwrap().text.contains("Change is already in Nu Metal"));
+
+        app.on_key(key('A'));
+        let _ = jobs.try_recv();
+        app.on_key(key('j'));
+        app.on_key(enter());
+        let e = written(&mut jobs);
+        assert_eq!(e, edit::Edit::Add { playlist_id: "p3".into(), playlist: "Shared".into(), track_id: "t1".into(), title: "Change".into() });
+        app.loading.clear();
+        app.on_msg(Msg::Edited { edit: e, result: Ok(()) }, &mut images);
+        assert_eq!(app.notice.as_ref().unwrap().text, "added Change to Shared");
+        assert!(app.loading.contains(&DataKey::Playlists), "Playlists refetched");
+
+        app.on_key(key('A'));
+        app.on_key(esc());
+        assert!(app.playlist_picker.is_none());
+        app.on_msg(Msg::Edited { edit: edit::Edit::Create { name: "X".into() }, result: Err("500".into()) }, &mut images);
+        assert!(app.notice.as_ref().is_some_and(|n| n.error && n.text == "creating X failed: 500"));
+    }
+
+    #[tokio::test]
+    async fn new_and_rename_playlist_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.on_key(key('N'));
+        for c in "Gym j".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("New playlist: Gym j█"));
+        app.on_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.on_key(enter());
+        assert!(app.prompt.is_none());
+        assert_eq!(written(&mut jobs), edit::Edit::Create { name: "Gym".into() });
+
+        app.on_key(key('N'));
+        app.on_key(esc());
+        assert!(app.prompt.is_none());
+        assert!(jobs.try_recv().is_err(), "Esc cancels");
+
+        app.on_key(key('4'));
+        app.on_key(key('e'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("Rename Nu Metal: Nu Metal█"));
+        app.on_key(ctrl('w'));
+        for c in "Core".chars() {
+            app.on_key(key(c));
+        }
+        app.on_key(enter());
+        assert_eq!(written(&mut jobs), edit::Edit::Rename { playlist_id: "p1".into(), from: "Nu Metal".into(), name: "Nu Core".into() });
+
+        // Not own: refused. On the open own playlist's page: that one.
+        app.on_key(key('j'));
+        app.on_key(key('e'));
+        assert!(app.prompt.is_none());
+        assert!(app.notice.as_ref().unwrap().text.contains("isn't yours"));
+        app.on_key(key('k'));
+        app.on_key(enter());
+        app.on_key(key('e'));
+        assert!(matches!(&app.prompt, Some(app::Prompt::Name { rename: Some(p), .. }) if p.id == "p1"));
+    }
+
+    #[tokio::test]
+    async fn d_on_a_playlist_asks_first_and_on_its_tracks_removes_right_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.on_key(key('4'));
+        app.on_key(key('j'));
+        app.on_key(key('d'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("Remove Their Mix from your library? y/n"));
+        app.on_key(key('n'));
+        assert!(app.prompt.is_none() && jobs.try_recv().is_err());
+
+        app.on_key(key('k'));
+        app.on_key(key('d'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("Delete playlist Nu Metal? y/n"));
+        app.on_key(key('y'));
+        let e = written(&mut jobs);
+        assert_eq!(e, edit::Edit::Drop { playlist_id: "p1".into(), name: "Nu Metal".into(), own: true });
+        app.on_msg(Msg::Edited { edit: e, result: Ok(()) }, &mut images);
+        assert_eq!(app.notice.as_ref().unwrap().text, "deleted Nu Metal");
+
+        // A track of an own playlist: the selected copy goes, no question.
+        open_nu_metal(&mut app);
+        app.on_key(key('G'));
+        app.on_key(key('d'));
+        assert!(app.prompt.is_none());
+        assert_eq!(written(&mut jobs), edit::Edit::RemoveTrack { playlist_id: "p1".into(), playlist: "Nu Metal".into(), track_id: "t1".into(), title: "Change".into(), occurrence: 1 });
+        // The playlist left the library while its page was open: back to Playlists.
+        app.on_msg(Msg::Edited { edit: edit::Edit::Drop { playlist_id: "p1".into(), name: "Nu Metal".into(), own: true }, result: Ok(()) }, &mut images);
+        assert_eq!(app.top().kind, pages::PageKind::Tab(pages::Tab::Playlists));
+    }
+
+    #[tokio::test]
+    async fn d_in_the_queue_still_removes_from_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());
+        let (commander, mut sent) = crate::remote::Commander::capture();
+        app.commander = Some(commander);
+        app.on_msg(Msg::Remote(crate::remote::RemoteMsg::State(Box::new(remote_state()))), &mut images);
+        let ids = vec!["cur".to_string(), "q1".into(), "n1".into()];
+        let tracks = vec![track("cur", "Change"), track("q1", "Digital Bath"), track("n1", "Passenger")];
+        app.on_msg(Msg::Remote(crate::remote::RemoteMsg::Meta { ids, result: Ok(tracks) }), &mut images);
+        app.on_key(key('8'));
+        app.on_key(key('j'));
+        assert_eq!(app.top().selected_key().as_deref(), Some("t:q1"));
+        app.on_key(key('d'));
+        let out = command(sent.try_recv().unwrap());
+        assert!(matches!(out.cmds[..], [fastify_core::RemoteCommand::SetQueue { .. }]), "{:?}", out.cmds);
+        assert!(jobs.try_recv().is_err());
+        assert!(app.prompt.is_none());
     }
 }
