@@ -34,6 +34,7 @@ use crate::paths::Paths;
 use crate::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use crate::resume;
 use crate::spotify::{self, Spotify};
+use crate::state;
 use app::{App, Msg};
 use images::Images;
 use keys::Keymap;
@@ -83,13 +84,15 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
 
     let t = Instant::now();
     let sink = if opts.null_sink { SinkKind::Null } else { SinkKind::Device };
-    let popts = PlayerOptions { sink, normalisation: config.normalisation.then_some(config.normalisation_level), volume: config.volume };
+    let volume = state::start_volume(&paths.state_file(), config.volume);
+    let popts = PlayerOptions { sink, normalisation: config.normalisation.then_some(config.normalisation_level), volume };
     match Player::start(sp.core().clone(), popts) {
         Ok((player, events)) => {
             app.ctl = Some(Controller::new(sp.clone(), player, events, ShuffleStore::load(paths.shuffle_file())));
             debug!("player started in {} ms ({sink:?})", t.elapsed().as_millis());
             // Before Connect lists us: the first published state is the restored (paused) one.
             app.saver = Some(resume::Saver::new(paths.queue_file()));
+            app.volume_saver = Some(state::VolumeSaver::new(paths.state_file(), volume));
             if let Some(saved) = resume::load(&paths.queue_file()) {
                 app.restore_queue(saved);
             }
@@ -159,6 +162,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
         app.sync_connect();
         app.sync_mpris();
         app.save_queue(false);
+        app.save_volume(false);
         if app.quit {
             break;
         }
@@ -169,6 +173,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
     }
     info!("quit");
     app.save_queue(true);
+    app.save_volume(true);
     if let Some(r) = app.connect.take() {
         r.shutdown().await;
     }
@@ -291,6 +296,51 @@ mod tests {
         // j moves to the second Home row.
         app.on_key(key('j'));
         assert_eq!(app.top().selected_key().as_deref(), Some("c:album_a1"));
+    }
+
+    #[tokio::test]
+    async fn q_closes_views_and_only_ctrl_c_quits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _images, _rx) = test_app(dir.path());
+        let depth = app.stack.len();
+        app.on_key(key('q'));
+        assert!(!app.quit);
+        assert_eq!(app.stack.len(), depth);
+
+        app.on_key(key('i'));
+        assert_eq!(app.top().kind, pages::PageKind::NowPlaying);
+        app.on_key(key('q'));
+        assert_ne!(app.top().kind, pages::PageKind::NowPlaying);
+        assert_eq!(app.stack.len(), depth);
+
+        app.on_key(key('?'));
+        assert!(app.help.is_some());
+        app.on_key(key('q'));
+        assert!(app.help.is_none());
+        assert!(!app.quit);
+
+        app.on_key(key('?'));
+        app.on_key(ctrl('c'));
+        assert!(app.quit);
+    }
+
+    #[tokio::test]
+    async fn installed_update_asks_for_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(!screen(&t).contains("new version installed"));
+
+        app.on_msg(Msg::UpdateInstalled("0123456789abcdef0123456789abcdef01234567".into()), &mut images);
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("new version installed (0123456): restart fastui to use it"), "{s}");
+        assert!(s.contains("new version installed: restart · ? help"), "{s}");
+
+        app.notice = None;
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("new version installed: restart · ? help"));
     }
 
     fn remote_state() -> fastify_core::RemoteState {
@@ -525,7 +575,7 @@ mod tests {
         let (mut app, mut images, _rx) = test_app(dir.path());
         let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
-        app.on_key(key('/'));
+        app.on_key(key('2'));
         assert_eq!(app.input, Some(app::Input::Search));
         for c in "abc j".chars() {
             app.on_key(key(c));
@@ -538,11 +588,97 @@ mod tests {
         assert_eq!(app.focus, Pane::Library);
         app.on_key(ctrl('l'));
         assert_eq!(app.focus, Pane::Main);
-        // `/` from another tab jumps back to Search with the input focused.
-        app.on_key(key('1'));
+        // On the Search tab `/` is its own search: the box.
         app.on_key(key('/'));
+        assert_eq!(app.input, Some(app::Input::Search));
+        app.on_key(esc());
+        // `2` from another tab jumps back to Search with the input focused.
+        app.on_key(key('1'));
+        app.on_key(key('2'));
         assert_eq!(app.root_tab(), pages::Tab::Search);
         assert_eq!(app.input, Some(app::Input::Search));
+        assert_eq!(app.search_text, "abc j", "the query stays");
+    }
+
+    fn esc() -> KeyEvent {
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
+    }
+
+    fn enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    fn playlist(id: &str, name: &str) -> crate::models::Playlist {
+        crate::models::Playlist { id: id.into(), name: name.into(), owner: "me".into(), owner_name: String::new(), image_url: None, length: 2, collaborative: false }
+    }
+
+    #[tokio::test]
+    async fn slash_filters_the_open_playlist_and_stays_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.data.insert(DataKey::Playlists, Data::Playlists(vec![playlist("p1", "Nu Metal")]));
+        app.data.insert(DataKey::Playlist("p1".into()), Data::Tracks(vec![track("t1", "Change"), track("t2", "Digital Bath"), track("t3", "Passenger")]));
+        app.set_focus(Pane::Library);
+        app.on_key(key('j'));
+        app.on_key(enter());
+        assert!(matches!(app.top().kind, pages::PageKind::Context(_)));
+        let depth = app.stack.len();
+
+        app.on_key(key('/'));
+        assert_eq!(app.input, Some(app::Input::Filter));
+        for c in "bath".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("filter: bath█") && s.contains("1 match"), "{s}");
+        assert!(s.contains("Digital Bath") && !s.contains("Passenger"), "{s}");
+        app.on_key(enter());
+        assert_eq!(app.input, None);
+        assert_eq!(app.top().filter.as_deref(), Some("bath"), "Enter keeps it");
+        assert!(matches!(app.top().kind, pages::PageKind::Context(_)));
+        assert_eq!(app.stack.len(), depth);
+        assert_ne!(app.root_tab(), pages::Tab::Search);
+        app.on_key(esc());
+        assert_eq!(app.top().filter, None, "Esc clears it");
+
+        // Now Playing has no list.
+        app.on_key(key('i'));
+        app.on_key(key('/'));
+        assert_eq!(app.input, None);
+    }
+
+    #[tokio::test]
+    async fn slash_filters_the_library_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.data.insert(DataKey::Playlists, Data::Playlists(vec![playlist("p1", "Nu Metal"), playlist("p2", "Focus"), playlist("p3", "Metalcore")]));
+        app.set_focus(Pane::Library);
+        app.on_key(key('/'));
+        assert_eq!(app.input, Some(app::Input::LibraryFilter));
+        for c in "metal".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("Nu Metal") && s.contains("Metalcore"), "{s}");
+        assert!(!s.contains("Focus") && !s.contains("♥ Liked Songs"), "{s}");
+        assert!(s.contains("filter: metal█"), "{s}");
+        app.on_key(enter());
+        assert_eq!(app.input, None);
+        assert_eq!(app.lib_filter.as_deref(), Some("metal"), "Enter keeps it");
+        app.on_key(key('j'));
+        app.on_key(key('j'));
+        app.on_key(enter());
+        assert!(matches!(&app.top().kind, pages::PageKind::Context(i) if i.title == "Metalcore"), "selection follows the filtered list");
+
+        app.set_focus(Pane::Library);
+        app.on_key(esc());
+        assert_eq!(app.lib_filter, None, "Esc clears it");
+        assert_eq!(app.library_view().len(), 4);
+        assert_eq!(app.lib_sel, 3, "selection stays on Metalcore");
     }
 
     #[tokio::test]
@@ -579,5 +715,25 @@ mod tests {
         assert_eq!(app.top().selected_key(), None, "still loading");
         app.on_msg(Msg::Loaded { key: DataKey::Playlist("p1".into()), result: Ok(playlist()), from_cache: true, ms: 0 }, &mut images);
         assert_eq!(app.top().selected_key().as_deref(), Some("t:cur:2"));
+    }
+
+    #[tokio::test]
+    async fn playlist_without_picture_gets_mosaic_of_first_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let info = |image_url: Option<&str>| ContextInfo {
+            context: crate::models::ContextRef::Playlist("p1".into()),
+            title: "P".into(),
+            subtitle: String::new(),
+            image_url: image_url.map(str::to_string),
+        };
+        assert_eq!(app.context_cover(&info(None)), None);
+        let with_cover = |id: &str, cover: &str| crate::models::Track { image_url: Some(cover.into()), ..track(id, id) };
+        let tracks = vec![with_cover("t1", "a"), with_cover("t2", "a"), with_cover("t3", "b"), with_cover("t4", "c"), with_cover("t5", "d")];
+        app.on_msg(Msg::Loaded { key: DataKey::Playlist("p1".into()), result: Ok(Data::Tracks(tracks)), from_cache: false, ms: 0 }, &mut images);
+        assert_eq!(app.context_cover(&info(None)), Some("mosaic:a b c d"));
+        assert_eq!(app.context_cover(&info(Some("uploaded"))), Some("uploaded"));
+        app.on_msg(Msg::Mosaic { playlist_id: "p1".into(), url: Some("e".into()), source: "network" }, &mut images);
+        assert_eq!(app.context_cover(&info(None)), Some("e"));
     }
 }

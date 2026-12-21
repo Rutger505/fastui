@@ -288,6 +288,29 @@ impl Spotify {
         Ok(list)
     }
 
+    /// First tracks of a playlist for its cover mosaic, no network: the full playlist snapshot
+    /// (`true`) or the last [`Self::playlist_cover_tracks`] one (`false`).
+    pub fn cached_playlist_cover_tracks(&self, id: &str) -> Option<(Vec<Track>, bool)> {
+        if let Some(t) = self.cached_playlist(id) {
+            return Some((t, true));
+        }
+        self.snaps.get(&format!("playlist_cover_{id}")).map(|t| (t, false))
+    }
+
+    /// The playlist's first four tracks (cheaper than the whole playlist), for its cover mosaic.
+    pub async fn playlist_cover_tracks(&self, id: &str) -> Result<Vec<Track>> {
+        let t = Instant::now();
+        let list: Vec<Track> = self
+            .core
+            .clone()
+            .playlist_cover_tracks(id.to_string())
+            .await
+            .with_context(|| format!("playlist {id} cover tracks"))?;
+        debug!("playlist {id}: {} cover tracks in {} ms", list.len(), t.elapsed().as_millis());
+        self.snaps.put(&format!("playlist_cover_{id}"), list.clone());
+        Ok(list)
+    }
+
     pub fn cached_album(&self, id: &str) -> Option<AlbumPage> {
         self.snaps.get(&format!("album_{id}"))
     }
