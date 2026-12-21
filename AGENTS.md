@@ -24,7 +24,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - `src/config.rs` `Config`/`ConnectConfig` (`config.toml`); `src/paths.rs` `Paths` (XDG dirs, `FASTUI_*_DIR` overrides, file names); `src/logging.rs` filter (`expand`, `directives`) + file/stderr init.
 - `src/spotify.rs` `Spotify`: service over `FastifyCore`; `cached_x()` (snapshot, no network) / `x().await` (fetch + store snapshot) pairs, `Snapshots` key = JSON file in `<cache>/library`; login, search, likes, lyrics, autoplay.
 - `src/models.rs`: serde snapshot models (`Playlist`, `Album`, `Artist`, `AlbumPage`, `ArtistPage`, `SearchResults`, `Lyrics`) via `From<core record>`; re-exports `Track` (= core `TrackInfo`), `ContextRef`, `ContextInfo`, `PlayedContext`.
-- `src/covers.rs` `Covers` disk cache, `CoverSize`, `sized_url`; `src/tui/images.rs` `Images`: decoded/encoded per size, misses load off-thread.
+- `src/covers.rs` `Covers` disk cache, `CoverSize`, `sized_url`, `mosaic_url` (2x2 `mosaic:` urls, composed + cached per size like downloads); `src/tui/images.rs` `Images`: decoded/encoded per size, misses load off-thread.
 - `src/player/`: `mod.rs` API (`Player`, `PlayRequest`, `PlayerEvent`, `Status`, `PlayState`), `engine.rs` thread (decode, gapless append, position, events, loader threads), `decoder.rs` symphonia over `TrackStream`, `output.rs` buffer + cpal/null sink, `prefetch.rs`.
 - `src/controller.rs` `Controller`: owns `Queue` + `Player` + `Prefetcher`; history, gapless preload, prefetch, autoplay, end-of-track advance. Methods take a `source` (`"key"`, `"connect"`, …) that ends up in the logs.
 - `src/state.rs`: app-written settings `<state>/state.json` (`AppState`, debounced `VolumeSaver`), never `config.toml`.
@@ -52,6 +52,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - Connect in: core receiver → `Msg::ConnectRequest` → `on_connect_request` → `Receiver::handle` → `Controller`.
 - Remote out: watchers → `Msg::Remote(RemoteMsg)` → `apply_remote` → `Remote`; bar and Queue tab read `Remote` while `is_remote()`.
 - Covers: `ui` → `Images::get` miss → `Covers::get` (disk or i.scdn.co) → decode/encode → `Msg::Cover`.
+- Playlist without a picture (core `image_url` None): `ui::draw_rows` returns drawn ones with no known mosaic → `App::want_mosaics` (once per run: snapshot, then core `playlist_cover_tracks` unless the whole playlist is cached) → `Msg::Mosaic` → `App::mosaics`; a loaded `DataKey::Playlist` recomputes it. Rows use `App::context_cover`.
 
 ## Recipes
 

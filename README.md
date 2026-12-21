@@ -42,7 +42,8 @@ fastui --version # version + git commit
 - **Main**: the tab or an opened playlist/album/artist page (page history: `h` goes back).
   Home = recently played playlists/albums/Liked Songs (any device) plus artists played here.
   Rows have covers (kitty graphics in Ghostty/kitty, sixel/iTerm2 elsewhere, halfblocks
-  otherwise).
+  otherwise). Playlists without an uploaded picture get a 2x2 of their first album covers,
+  like Spotify (one cover when there are fewer than 4 albums).
 - **Now playing bar**: cover, title, artists, album, progress, shuffle/repeat/volume, ♥.
 - **Now playing view** (`i`): big cover + lyrics (synced ones follow the song).
 - Starts from the cached snapshots (no network for the first frame), refreshes in the

@@ -282,7 +282,13 @@ fn draw_filter_line(buf: &mut Buffer, area: Rect, y: u16, filter: &str, editing:
 
 fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused: bool, pos_y: u16) {
     let first = app.top_mut().scroll_into_view(area.height);
-    let app = &*app;
+    let missing = draw_rows(f, app, img, area, focused, pos_y, first);
+    app.want_mosaics(missing);
+}
+
+/// Draws the visible rows; returns the playlists among them whose mosaic isn't known yet.
+fn draw_rows(f: &mut Frame, app: &App, img: &mut Images, area: Rect, focused: bool, pos_y: u16, first: usize) -> Vec<String> {
+    let mut missing = Vec::new();
     let page = app.top();
     let playing_track = app.current_track();
     let playing_id = playing_track.as_ref().map(|t| t.id.as_str());
@@ -312,7 +318,14 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
                 draw_track_row(f, img, row, track, RowFlags { selected, focused, playing, liked, album: show_album }, *note);
             }
             Item::Context { info, played_at } => {
-                let cover = Cover { url: info.image_url.as_deref(), liked: info.context == ContextRef::Liked };
+                if info.image_url.is_none()
+                    && img.active()
+                    && let ContextRef::Playlist(id) = &info.context
+                    && !app.mosaics.contains_key(id)
+                {
+                    missing.push(id.clone());
+                }
+                let cover = Cover { url: app.context_cover(info), liked: info.context == ContextRef::Liked };
                 let text = draw_row_base(f, img, row, cover, selected, focused);
                 let buf = f.buffer_mut();
                 let age = played_at.map(format_age);
@@ -335,6 +348,7 @@ fn draw_list(f: &mut Frame, app: &mut App, img: &mut Images, area: Rect, focused
             put_right(buf, area.right().saturating_sub(1), pos_y, &format!(" {pos} "), Style::default().fg(FAINT));
         }
     }
+    missing
 }
 
 struct Cover<'a> {
