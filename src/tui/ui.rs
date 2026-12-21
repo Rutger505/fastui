@@ -14,7 +14,7 @@ use super::app::{App, Help, Input, LyricsState, PickerEntry, Prompt};
 use super::focus::Pane;
 use super::images::Images;
 use super::keys::{Action, format_keys};
-use super::pages::{DataKey, Item, PageKind, Tab, TrackRole, format_age, format_ms};
+use super::pages::{DataKey, Item, PageKind, Tab, TrackRole, format_age, format_ms, scroll_offset};
 use crate::covers::CoverSize;
 use crate::models::{ContextRef, Track};
 use crate::player::PlayState;
@@ -148,11 +148,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     if h == 0 {
         return;
     }
-    if app.lib_sel < app.lib_offset {
-        app.lib_offset = app.lib_sel;
-    } else if app.lib_sel >= app.lib_offset + h {
-        app.lib_offset = app.lib_sel + 1 - h;
-    }
+    app.lib_offset = scroll_offset(app.lib_offset.min(app.lib_sel), app.lib_sel, view.len(), inner.height, |_| 1);
     let open = match &app.top().kind {
         PageKind::Context(i) => Some(i.context.clone()),
         PageKind::Tab(Tab::Liked) => Some(ContextRef::Liked),
