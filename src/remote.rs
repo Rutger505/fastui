@@ -889,8 +889,8 @@ impl Commander {
         (Self { tx }, rx)
     }
 
-    pub fn send(&self, out: Outgoing) {
-        info!("remote {} on {} (key, {})", out.label, out.to, if out.jam.is_some() { "through the Jam" } else { "to the device" });
+    pub fn send(&self, out: Outgoing, source: &'static str) {
+        info!("remote {} on {} ({source}, {})", out.label, out.to, if out.jam.is_some() { "through the Jam" } else { "to the device" });
         self.push(Job::Command(out));
     }
 

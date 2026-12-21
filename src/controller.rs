@@ -293,32 +293,32 @@ impl Controller {
         self.after_change();
     }
 
-    pub fn toggle_shuffle(&mut self) {
-        self.set_shuffle(!self.queue.shuffle());
+    pub fn toggle_shuffle(&mut self, source: &'static str) {
+        self.set_shuffle(!self.queue.shuffle(), source);
     }
 
-    pub fn set_shuffle(&mut self, on: bool) {
+    pub fn set_shuffle(&mut self, on: bool, source: &'static str) {
         if self.queue.shuffle() == on {
-            debug!("shuffle already {}", if on { "on" } else { "off" });
+            debug!("shuffle already {} ({source})", if on { "on" } else { "off" });
             return;
         }
         self.queue.set_shuffle(on);
         if let Some(c) = self.queue.context() {
             self.shuffle.set(&c.context.key(), on);
         }
-        info!("shuffle {}", if on { "on" } else { "off" });
+        info!("shuffle {} ({source})", if on { "on" } else { "off" });
         self.after_change();
     }
 
-    pub fn cycle_repeat(&mut self) -> Repeat {
+    pub fn cycle_repeat(&mut self, source: &'static str) -> Repeat {
         let r = self.queue.repeat().cycle();
-        self.set_repeat(r);
+        self.set_repeat(r, source);
         r
     }
 
-    pub fn set_repeat(&mut self, r: Repeat) {
+    pub fn set_repeat(&mut self, r: Repeat, source: &'static str) {
         self.queue.set_repeat(r);
-        info!("repeat {r:?}");
+        info!("repeat {r:?} ({source})");
         self.after_change();
     }
 
@@ -534,7 +534,7 @@ mod tests {
         let (player, events) = Player::start(sp.core().clone(), opts).unwrap();
         let mut ctl = Controller::new(sp, player, events, ShuffleStore::load(dir.join("data/shuffle.json")));
         // Repeat keeps autoplay (network) out of these tests.
-        ctl.set_repeat(Repeat::Context);
+        ctl.set_repeat(Repeat::Context, "test");
         ctl
     }
 
@@ -616,7 +616,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ctl = controller(dir.path());
         play(&mut ctl, &["a", "b", "c", "d"]);
-        ctl.set_shuffle(true);
+        ctl.set_shuffle(true, "test");
         let last = ctl.queue.upcoming_context().len() - 1;
         ctl.skip_to_context(last, "test");
         let ended = current(&ctl);
