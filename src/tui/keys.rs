@@ -251,8 +251,7 @@ actions! {
     Open "open" "Open (on a track: its album)" ["l", "<Right>"];
     Back "back" "Back (page history)" ["h", "<BS>", "<Left>"];
     PlaySelected "play_selected" "Play the selected item directly (also playlists/albums)" ["P"];
-    Search "search" "Search (from anywhere)" ["/"];
-    Filter "filter" "Filter the current list" ["f"];
+    Search "search" "Search the focused list (Search tab: the search box)" ["/", "f"];
     PlayPause "play_pause" "Play/pause" ["<Space>"];
     Next "next" "Next track" ["n"];
     Previous "previous" "Previous track" ["p"];
@@ -273,7 +272,7 @@ actions! {
     GoContext "go_context" "Open what's playing (its playlist/album)" ["gp"];
     Refresh "refresh" "Reload the current page from Spotify" ["R"];
     TabHome "tab_home" "Home (recently played)" ["1"];
-    TabSearch "tab_search" "Search" ["2"];
+    TabSearch "tab_search" "Search Spotify (Search tab, typing in the box)" ["2"];
     TabLiked "tab_liked" "Liked Songs" ["3"];
     TabPlaylists "tab_playlists" "Playlists" ["4"];
     TabAlbums "tab_albums" "Albums" ["5"];
@@ -284,6 +283,10 @@ actions! {
     Cancel "cancel" "Close view/overlay, leave input, clear filter" ["<Esc>", "q"];
     Quit "quit" "Quit" ["<C-c>"];
 }
+
+/// Old `[keys]` names, still accepted: their keys are added to the action's (default or
+/// configured) keys instead of replacing them, so an old config keeps the new default too.
+const ALIASES: &[(&str, Action)] = &[("filter", Action::Search)];
 
 /// Result of feeding one chord to the keymap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,13 +312,18 @@ impl Keymap {
     /// taken by an override is removed from the action that had it by default.
     pub fn with_overrides(overrides: &BTreeMap<String, Vec<String>>) -> Result<Self> {
         let mut user: BTreeMap<Action, Vec<Vec<Chord>>> = BTreeMap::new();
+        let mut aliased: Vec<(Action, Vec<Vec<Chord>>)> = Vec::new();
         for (name, keys) in overrides {
-            let Some(action) = Action::from_name(name) else {
+            let parsed = || keys.iter().map(|k| parse_keys(k)).collect::<Result<Vec<_>>>();
+            if let Some(action) = Action::from_name(name) {
+                user.insert(action, parsed()?);
+            } else if let Some(&(_, action)) = ALIASES.iter().find(|(old, _)| old == name) {
+                debug!("[keys]: {name} is an old name of {}, its keys are added", action.name());
+                aliased.push((action, parsed()?));
+            } else {
                 let known: Vec<&str> = Action::ALL.iter().map(|a| a.name()).collect();
                 bail!("[keys]: unknown action {name:?}; known: {}", known.join(", "));
-            };
-            let parsed = keys.iter().map(|k| parse_keys(k)).collect::<Result<Vec<_>>>()?;
-            user.insert(action, parsed);
+            }
         }
         let mut bindings = BTreeMap::new();
         for &a in Action::ALL {
@@ -326,7 +334,7 @@ impl Keymap {
                 bindings.insert(parse_keys(k)?, a);
             }
         }
-        for (a, seqs) in user {
+        for (a, seqs) in user.into_iter().chain(aliased) {
             for seq in seqs {
                 if let Some(old) = bindings.insert(seq.clone(), a)
                     && old != a
@@ -468,6 +476,20 @@ mod tests {
         let mut km = Keymap::defaults();
         assert_eq!(km.feed(Chord::plain('q')), Feed::Action(Action::Cancel));
         assert_eq!(km.feed(ctrl('c')), Feed::Action(Action::Quit));
+    }
+
+    #[test]
+    fn old_filter_name_adds_keys_to_search() {
+        let mut o = BTreeMap::new();
+        o.insert("filter".to_string(), vec!["F".to_string()]);
+        let mut km = Keymap::with_overrides(&o).unwrap();
+        assert_eq!(km.feed(Chord::plain('F')), Feed::Action(Action::Search));
+        assert_eq!(km.feed(Chord::plain('/')), Feed::Action(Action::Search));
+        o.insert("search".to_string(), vec!["S".to_string()]);
+        let mut km = Keymap::with_overrides(&o).unwrap();
+        assert_eq!(km.feed(Chord::plain('/')), Feed::Unbound);
+        assert_eq!(km.feed(Chord::plain('S')), Feed::Action(Action::Search));
+        assert_eq!(km.feed(Chord::plain('F')), Feed::Action(Action::Search));
     }
 
     #[test]
