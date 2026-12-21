@@ -269,6 +269,7 @@ actions! {
     Devices "devices" "Devices: move playback to another device or here, control a Jam" ["c"];
     Like "like" "Like/unlike the playing track" ["x"];
     LikeSelected "like_selected" "Like/unlike the selected track, save/unsave an album, follow/unfollow an artist" ["X"];
+    SavePage "save_page" "Save/unsave the open album, follow/unfollow the open artist (else the selected album/artist)" ["S"];
     NowPlaying "now_playing" "Toggle the now playing view (cover + lyrics)" ["i"];
     GoAlbum "go_album" "Open the album of the selected (or playing) track" ["ga"];
     GoArtist "go_artist" "Open the artist of the selected (or playing) track" ["gr"];

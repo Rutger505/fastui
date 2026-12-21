@@ -951,6 +951,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn s_saves_the_open_album_or_follows_the_open_artist() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let ctx = |context, title: &str| PlayedContext { info: ContextInfo { context, title: title.into(), subtitle: String::new(), image_url: None }, played_at: 0 };
+        let recent = vec![ctx(crate::models::ContextRef::Artist("ar1".into()), "Deftones"), ctx(crate::models::ContextRef::Album("a1".into()), "Around the Fur")];
+        app.on_msg(Msg::Loaded { key: DataKey::Recent, result: Ok(Data::Recent(recent)), from_cache: false, ms: 0 }, &mut images);
+        let deftones = crate::models::Artist { id: "ar1".into(), name: "Deftones".into(), image_url: None };
+        let fur = crate::models::Album { id: "a1".into(), name: "Around the Fur".into(), artists: "Deftones".into(), image_url: None, artist_refs: vec![], year: None, album_type: String::new() };
+        let artist_page = crate::models::ArtistPage { artist: deftones, biography: None, monthly_listeners: Some(1), followed: None, top_tracks: vec![track("t1", "Change")], albums: vec![fur.clone()], related: vec![] };
+        app.data.insert(DataKey::Artist("ar1".into()), Data::Artist(artist_page));
+        app.data.insert(DataKey::Album("a1".into()), Data::Album(crate::models::AlbumPage { album: fur, tracks: vec![track("t2", "Rickets")] }));
+        app.data.insert(DataKey::Albums, Data::Albums(vec![]));
+        app.data.insert(DataKey::Artists, Data::Artists(vec![]));
+
+        app.on_key(enter());
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(matches!(app.top().selected(), Some(pages::Item::Track { .. })), "a Popular track is selected");
+        app.on_key(key('S'));
+        assert_eq!(written(&mut jobs), edit::Edit::FollowArtist { artist_id: "ar1".into(), name: "Deftones".into(), follow: true });
+
+        app.on_key(esc());
+        app.on_key(key('j'));
+        app.on_key(enter());
+        assert!(matches!(&app.top().kind, pages::PageKind::Context(i) if i.title == "Around the Fur"));
+        app.on_key(key('S'));
+        assert_eq!(written(&mut jobs), edit::Edit::SaveAlbum { album_id: "a1".into(), name: "Around the Fur".into(), saved: true });
+
+        app.on_key(key('4'));
+        app.on_key(key('S'));
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(app.notice.as_ref().unwrap().text, "nothing to save here");
+    }
+
+    #[tokio::test]
     async fn d_in_the_queue_still_removes_from_the_queue() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());

@@ -80,6 +80,8 @@ while typing in the search box; Escape is never needed for that.
 - `x`: like/unlike the playing track; `X`: the selected track, or save/unsave the selected album
   and follow/unfollow the selected artist (on an album/artist page without a selected row: that
   album/artist). Liked tracks, saved albums and followed artists get a ♥
+- `S`: save/unsave the open album, follow/unfollow the open artist (whatever row is selected);
+  on other pages the selected album/artist row
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
 - `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
 

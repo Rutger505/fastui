@@ -172,6 +172,17 @@ pub fn toggle(kind: &PageKind, item: Option<&Item>, albums: Option<&[Album]>, ar
     toggle_context(info, albums, artists)
 }
 
+/// `S`: an album/artist page saves/follows its own album/artist whatever row is selected;
+/// elsewhere the selected album/artist row.
+pub fn save_page(kind: &PageKind, item: Option<&Item>, albums: Option<&[Album]>, artists: Option<&[Artist]>) -> Result<Toggle, String> {
+    let is_saveable = |info: &ContextInfo| matches!(info.context, ContextRef::Album(_) | ContextRef::Artist(_));
+    match (kind, item) {
+        (PageKind::Context(info), _) if is_saveable(info) => toggle_context(info, albums, artists),
+        (_, Some(Item::Context { info, .. })) if is_saveable(info) => toggle_context(info, albums, artists),
+        _ => Err("nothing to save here".into()),
+    }
+}
+
 fn toggle_context(info: &ContextInfo, albums: Option<&[Album]>, artists: Option<&[Artist]>) -> Result<Toggle, String> {
     let name = info.title.clone();
     match &info.context {
@@ -371,6 +382,24 @@ mod tests {
         assert_eq!(x(&artist_page, Some(&row(&tr("a"), 0))), Ok(Toggle::Like(tr("a"))), "a track row still likes");
         assert!(x(&home, None).is_err());
         assert!(x(&home, Some(&ctx(ContextRef::Playlist("p".into())))).unwrap_err().contains("with d"));
+    }
+
+    #[test]
+    fn s_prefers_the_page_over_the_row() {
+        let albums = [album("saved")];
+        let artists = [artist("followed")];
+        let ctx = |c| Item::Context { info: info(c), played_at: None };
+        let s = |kind: &PageKind, item: Option<&Item>| save_page(kind, item, Some(&albums), Some(&artists));
+        let artist_page = PageKind::Context(info(ContextRef::Artist("new".into())));
+        assert!(matches!(s(&artist_page, Some(&row(&tr("a"), 0))), Ok(Toggle::Edit(Edit::FollowArtist { follow: true, .. }))));
+        assert!(matches!(s(&artist_page, Some(&ctx(ContextRef::Album("x".into())))), Ok(Toggle::Edit(Edit::FollowArtist { .. }))), "the page, not the release row");
+        let album_page = PageKind::Context(info(ContextRef::Album("saved".into())));
+        assert!(matches!(s(&album_page, Some(&row(&tr("a"), 0))), Ok(Toggle::Edit(Edit::SaveAlbum { saved: false, .. }))));
+        let home = PageKind::Tab(Tab::Home);
+        assert!(matches!(s(&home, Some(&ctx(ContextRef::Album("x".into())))), Ok(Toggle::Edit(Edit::SaveAlbum { saved: true, .. }))));
+        assert_eq!(s(&home, Some(&ctx(ContextRef::Playlist("p".into())))), Err("nothing to save here".into()));
+        assert_eq!(s(&page("p"), Some(&row(&tr("a"), 0))), Err("nothing to save here".into()));
+        assert_eq!(s(&home, None), Err("nothing to save here".into()));
     }
 
     #[test]

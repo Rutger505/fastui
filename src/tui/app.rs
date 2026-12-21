@@ -1250,6 +1250,7 @@ impl App {
                 None => self.notify("nothing playing".into(), false),
             },
             LikeSelected => self.toggle_selected(),
+            SavePage => self.save_page(),
             NowPlaying => self.toggle_now_playing(),
             GoAlbum => self.go_album(),
             GoArtist => self.go_artist(),
@@ -2163,7 +2164,20 @@ impl App {
             return;
         }
         let page = self.top();
-        match edit::toggle(&page.kind, page.selected(), self.saved_albums(), self.followed_artists()) {
+        let toggle = edit::toggle(&page.kind, page.selected(), self.saved_albums(), self.followed_artists());
+        self.apply_toggle(toggle);
+    }
+
+    /// S: save/follow the open album/artist page, else the selected album/artist row.
+    fn save_page(&mut self) {
+        let page = self.top();
+        let item = if self.focus == Pane::Main { page.selected() } else { None };
+        let toggle = edit::save_page(&page.kind, item, self.saved_albums(), self.followed_artists());
+        self.apply_toggle(toggle);
+    }
+
+    fn apply_toggle(&mut self, toggle: Result<Toggle, String>) {
+        match toggle {
             Ok(Toggle::Like(t)) => self.toggle_like(t),
             Ok(Toggle::Edit(e)) => self.request(e),
             Ok(Toggle::Unknown(key)) => {
