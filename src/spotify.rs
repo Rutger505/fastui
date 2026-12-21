@@ -239,27 +239,31 @@ impl Spotify {
 
     /// Followed artists, most recently followed first. The core only lists ids; names/images
     /// come from the artist page (cached per artist, so only new follows cost a lookup).
-    pub async fn followed_artists(&self) -> Result<Vec<Artist>> {
+    /// While lookups run, `progress` gets the list so far with placeholders for pending ids.
+    pub async fn followed_artists(&self, progress: &(dyn Fn(Vec<Artist>) + Send + Sync)) -> Result<Vec<Artist>> {
         let t = Instant::now();
         let ids = self.core.clone().followed_artist_ids().await.context("followed artists")?;
-        let known: HashMap<String, Artist> =
-            self.cached_followed_artists().unwrap_or_default().into_iter().map(|a| (a.id.clone(), a)).collect();
-        let missing: Vec<String> = ids.iter().filter(|id| !known.contains_key(*id)).cloned().collect();
-        let mut fetched: HashMap<String, Artist> = HashMap::new();
+        let mut found: HashMap<String, Option<Artist>> = self
+            .cached_followed_artists()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.id.clone(), Some(a)))
+            .collect();
+        let missing: Vec<String> = ids.iter().filter(|id| !found.contains_key(*id)).cloned().collect();
+        if !missing.is_empty() {
+            info!("followed artists: looking up {} of {} names", missing.len(), ids.len());
+            progress(followed_list(&ids, &found));
+        }
         // 4 at a time: artist pages are a few requests each.
         for chunk in missing.chunks(4) {
             let pages = futures_util::future::join_all(chunk.iter().map(|id| self.artist(id))).await;
             for (id, page) in chunk.iter().zip(pages) {
-                match page {
-                    Ok(p) => {
-                        fetched.insert(id.clone(), p.artist);
-                    }
-                    Err(e) => warn!("followed artist {id}: header failed, left out: {e:#}"),
-                }
+                let artist = page.map(|p| p.artist).inspect_err(|e| warn!("followed artist {id}: header failed, left out: {e:#}")).ok();
+                found.insert(id.clone(), artist);
             }
+            progress(followed_list(&ids, &found));
         }
-        let list: Vec<Artist> =
-            ids.iter().filter_map(|id| known.get(id).or_else(|| fetched.get(id)).cloned()).collect();
+        let list = followed_list(&ids, &found);
         debug!("followed artists: {} ({} looked up) in {} ms", list.len(), missing.len(), t.elapsed().as_millis());
         self.snaps.put("artists", list.clone());
         Ok(list)
@@ -424,5 +428,34 @@ impl Spotify {
     /// Track metadata by id, in order.
     pub async fn tracks(&self, ids: Vec<String>) -> Result<Vec<Track>> {
         self.core.clone().tracks(ids).await.context("track metadata")
+    }
+}
+
+/// `ids` in order: known artists, a placeholder for ids not looked up yet, failed lookups left out.
+fn followed_list(ids: &[String], found: &HashMap<String, Option<Artist>>) -> Vec<Artist> {
+    ids.iter()
+        .filter_map(|id| match found.get(id) {
+            Some(a) => a.clone(),
+            None => Some(Artist::placeholder(id)),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artist(id: &str) -> Artist {
+        Artist { id: id.into(), name: format!("name {id}"), image_url: None }
+    }
+
+    #[test]
+    fn followed_list_keeps_order_with_placeholders_and_drops_failures() {
+        let ids: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let found = HashMap::from([("a".to_string(), Some(artist("a"))), ("c".to_string(), None), ("d".to_string(), Some(artist("d")))]);
+        let list = followed_list(&ids, &found);
+        assert_eq!(list, vec![artist("a"), Artist::placeholder("b"), artist("d")]);
+        assert!(list[1].is_placeholder());
+        assert_eq!(list[1].info().title, "… b");
     }
 }

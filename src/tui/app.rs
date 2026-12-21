@@ -33,6 +33,8 @@ const VOLUME_STEP: u8 = 5;
 
 pub enum Msg {
     Loaded { key: DataKey, result: Result<Data, String>, from_cache: bool, ms: u64 },
+    /// Partial network result while `key` is still loading (shown, not final).
+    Progress { key: DataKey, data: Data },
     Cover { key: ImgKey, result: Result<Protocol, String>, ms: u64 },
     /// Tracks of a context resolved: play them.
     Play { info: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize> },
@@ -281,7 +283,7 @@ impl App {
         let (sp, tx) = (self.sp.clone(), self.tx.clone());
         tokio::spawn(async move {
             let t = Instant::now();
-            let result = fetch(&sp, &key).await.map_err(|e| format!("{e:#}"));
+            let result = fetch(&sp, &key, &tx).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Loaded { key, result, from_cache: false, ms: now_ms(t) });
         });
         self.dirty = true;
@@ -321,6 +323,15 @@ impl App {
                 self.notify(format!("{}: {e}", key.label()), true);
             }
         }
+    }
+
+    fn on_progress(&mut self, key: DataKey, data: Data) {
+        if !self.loading.contains(&key) {
+            debug!("{}: progress after the final result, ignored", key.label());
+            return;
+        }
+        self.data.insert(key.clone(), data);
+        self.rebuild_pages(&key);
     }
 
     /// Re-build every open page that shows `key`.
@@ -369,6 +380,7 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg, images: &mut super::images::Images) {
         match msg {
             Msg::Loaded { key, result, from_cache, ms } => self.on_loaded(key, result, from_cache, ms),
+            Msg::Progress { key, data } => self.on_progress(key, data),
             Msg::Cover { key, result, ms } => {
                 images.loaded(key, result, ms);
                 self.dirty = true;
@@ -1822,13 +1834,18 @@ fn cached(sp: &Spotify, key: &DataKey) -> Option<Data> {
     })
 }
 
-async fn fetch(sp: &Spotify, key: &DataKey) -> anyhow::Result<Data> {
+async fn fetch(sp: &Spotify, key: &DataKey, tx: &mpsc::UnboundedSender<Msg>) -> anyhow::Result<Data> {
     Ok(match key {
         DataKey::Recent => Data::Recent(sp.recent().await?),
         DataKey::Liked => Data::Tracks(sp.liked().await?),
         DataKey::Playlists => Data::Playlists(sp.playlists().await?),
         DataKey::Albums => Data::Albums(sp.saved_albums().await?),
-        DataKey::Artists => Data::Artists(sp.followed_artists().await?),
+        DataKey::Artists => {
+            let progress = |list| {
+                let _ = tx.send(Msg::Progress { key: DataKey::Artists, data: Data::Artists(list) });
+            };
+            Data::Artists(sp.followed_artists(&progress).await?)
+        }
         DataKey::MadeForYou => Data::Playlists(sp.made_for_you().await?),
         DataKey::Playlist(id) => Data::Tracks(sp.playlist(id).await?),
         DataKey::Album(id) => Data::Album(sp.album(id).await?),

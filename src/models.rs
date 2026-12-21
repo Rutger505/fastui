@@ -161,11 +161,20 @@ impl Album {
 }
 
 impl Artist {
+    /// Stand-in row while the name is still being looked up; openable by id already.
+    pub fn placeholder(id: &str) -> Self {
+        Artist { id: id.to_string(), name: String::new(), image_url: None }
+    }
+
+    pub fn is_placeholder(&self) -> bool {
+        self.name.is_empty()
+    }
+
     pub fn info(&self) -> ContextInfo {
         ContextInfo {
             context: ContextRef::Artist(self.id.clone()),
-            title: self.name.clone(),
-            subtitle: "Artist".into(),
+            title: if self.is_placeholder() { format!("… {}", self.id) } else { self.name.clone() },
+            subtitle: if self.is_placeholder() { "Artist · loading".into() } else { "Artist".into() },
             image_url: self.image_url.clone(),
         }
     }
