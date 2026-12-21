@@ -32,6 +32,7 @@ use crate::connect;
 use crate::controller::Controller;
 use crate::history::ShuffleStore;
 use crate::mpris;
+use fastify_core::logupload::LogUploadReason;
 use crate::paths::Paths;
 use crate::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use crate::resume;
@@ -46,6 +47,8 @@ pub struct Options {
     pub null_sink: bool,
     /// Process start, for the time-to-first-frame log line.
     pub started: Instant,
+    /// None: log upload off (no key).
+    pub uploader: Option<crate::logupload::Uploader>,
 }
 
 enum Ev {
@@ -61,6 +64,9 @@ pub fn run(rt: &tokio::runtime::Runtime, paths: Paths, config: Config, opts: Opt
 }
 
 async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
+    if let Some(up) = opts.uploader {
+        crate::logupload::start(up);
+    }
     let keymap = Keymap::with_overrides(&config.keys).with_context(|| format!("config {}", paths.config_file().display()))?;
     let core = spotify::open_core(&paths, config.audio_cache_mb)?;
     let sp = Arc::new(Spotify::new(core, &paths)?);
@@ -112,6 +118,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
             Ok(r) => app.connect = Some(r),
             Err(e) => {
                 warn!("connect receiver failed to start: {e:#}");
+                crate::logupload::trigger_once(LogUploadReason::Connect, "connect receiver");
                 app.notify(format!("Spotify Connect: {e:#}"), true);
             }
         }
@@ -324,6 +331,23 @@ mod tests {
         app.on_key(key('?'));
         app.on_key(ctrl('c'));
         assert!(app.quit);
+    }
+
+    #[tokio::test]
+    async fn gl_uploads_logs_or_says_why_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(160, 36)).unwrap();
+        app.on_key(key('g'));
+        app.on_key(key('l'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("log upload off: no key"), "{s}");
+
+        app.on_msg(Msg::LogsUploaded(Ok("fastui/host/2026-12-21/101500-manual.log".into())), &mut images);
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("logs uploaded: fastui/host/2026-12-21/101500-manual.log"), "{s}");
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fastify_core::logupload::LogUploadReason;
 use fastify_core::{FastifyCore, JamInfo, RemoteCommand, RemoteDevice, RemoteState, RemoteTrack};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -797,6 +798,7 @@ pub fn spawn_watch(core: Arc<FastifyCore>, sink: Sink) {
                 Err(e) => {
                     let wait = backoff(failures);
                     warn!("connect watch failed, retrying in {} s: {e:#}", wait.as_secs());
+                    crate::logupload::trigger_once(LogUploadReason::Connect, "connect watch");
                     failures += 1;
                     tokio::time::sleep(wait).await;
                 }
@@ -844,6 +846,7 @@ pub fn spawn_jam_watch(core: Arc<FastifyCore>, sink: Sink) {
                 Err(e) => {
                     let wait = backoff(failures);
                     warn!("jam watch failed, retrying in {} s: {e:#}", wait.as_secs());
+                    crate::logupload::trigger_once(LogUploadReason::Jam, "jam watch");
                     failures += 1;
                     tokio::time::sleep(wait).await;
                 }

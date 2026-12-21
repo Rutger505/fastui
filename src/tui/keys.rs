@@ -274,6 +274,7 @@ actions! {
     GoAlbum "go_album" "Open the album of the selected (or playing) track" ["ga"];
     GoArtist "go_artist" "Open the artist of the selected (or playing) track" ["gr"];
     GoContext "go_context" "Open what's playing (its playlist/album)" ["gp"];
+    UploadLogs "upload_logs" "Upload the log since the last upload (bug report; status line shows the object key)" ["gl"];
     Refresh "refresh" "Reload the current page from Spotify" ["R"];
     TabHome "tab_home" "Home (recently played)" ["1"];
     TabSearch "tab_search" "Search Spotify (Search tab, typing in the box)" ["2"];
