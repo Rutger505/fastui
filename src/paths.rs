@@ -59,11 +59,6 @@ impl Paths {
         self.data_dir.join("queue.json")
     }
 
-    /// App-written settings (last volume), never `config.toml` (`state`).
-    pub fn state_file(&self) -> PathBuf {
-        self.state_dir.join("state.json")
-    }
-
     pub fn covers_dir(&self) -> PathBuf {
         self.cache_dir.join("covers")
     }

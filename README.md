@@ -6,7 +6,7 @@ session, CDN fetch/decrypt, audio cache), cache-first, so the library shows up i
 cached tracks start with no network.
 
 Status: TUI with local playback; Spotify Connect receiver (other devices can play on fastui)
-and remote control of other Connect devices and Jams.
+and remote control of other Connect devices and Jams; MPRIS (media keys, `playerctl`, bars).
 
 ## Install
 
@@ -42,8 +42,7 @@ fastui --version # version + git commit
 - **Main**: the tab or an opened playlist/album/artist page (page history: `h` goes back).
   Home = recently played playlists/albums/Liked Songs (any device) plus artists played here.
   Rows have covers (kitty graphics in Ghostty/kitty, sixel/iTerm2 elsewhere, halfblocks
-  otherwise). Playlists without an uploaded picture get a 2x2 of their first album covers,
-  like Spotify (one cover when there are fewer than 4 albums).
+  otherwise).
 - **Now playing bar**: cover, title, artists, album, progress, shuffle/repeat/volume, ♥.
 - **Now playing view** (`i`): big cover + lyrics (synced ones follow the song).
 - Starts from the cached snapshots (no network for the first frame), refreshes in the
@@ -60,19 +59,30 @@ while typing in the search box; Escape is never needed for that.
   sidebar: open; on the bar: now playing view
 - `l`: open (on a track: its album); `h`/`Backspace`: back (at the first page: to the sidebar)
 - `P`: play the selected playlist/album/artist (or track) directly
-- `/` (or `f`): search the focused list: the open page (playlist, album, Liked Songs, Queue, …)
-  or the Library pane. Live matches while typing, Enter keeps the filter, Esc clears it. Never
-  leaves the page; on the Search tab it focuses the search box, on Now Playing it does nothing
-- `2`: search Spotify from anywhere: the Search tab with the cursor in the box (live results
-  while typing, Enter searches now, Esc/↓ to the results); in the box `<C-w>` deletes a word,
-  `<C-u>` the line
+- `/`: search from anywhere (live results while typing, Enter searches now, Esc/↓ to the
+  results); in the box `<C-w>` deletes a word, `<C-u>` the line
+- `f`: filter the current list (Enter keeps it, Esc clears)
 - Playback: `Space` play/pause, `n` next, `p` previous, `<`/`,` and `>`/`.` seek 5 s,
   `+`/`=` and `-`/`_` volume, `s` shuffle, `r` repeat off/all/one
 - `a`: add the selected track to the queue; `d`: remove it (Queue tab)
 - `c`: devices: move playback to another device or here, leave a Jam
 - `x`: like/unlike the playing track; `X`: the selected track
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
-- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
+- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/`<C-c>`: quit
+
+## MPRIS (media keys, playerctl, bars)
+
+While the TUI runs it is `org.mpris.MediaPlayer2.fastui` on the session bus
+(`fastui.instance<pid>` if another fastui holds the name), so media keys, `playerctl -p fastui`
+and bar/OSD widgets see and control it.
+
+- Play/pause/stop/next/previous, seek and set position, volume, shuffle, loop
+  (`None`/`Playlist`/`Track` = repeat off/all/one) go the same way as the playback keys, so
+  they also control the remote device while fastui shows `⇄ on <device>`. Logged with source
+  `mpris`.
+- Metadata: title, artist, album, length, art URL (640 px cover), `xesam:url` (open.spotify.com).
+- Stop pauses (queue and position stay). No track list, playlists or `OpenUri`.
+- No session bus: a warning in the log, the TUI runs on without it.
 
 ## Remote control (Connect, Jam)
 
@@ -103,7 +113,8 @@ plays: only the keys move. The bar says `⇄ switching to <device>…` until the
 device (or fastui loaded the incoming state); playback keys wait meanwhile. Refused, device gone or
 not there within 8 s: the error is shown and the keys go back to what's really active. Not
 possible: while in somebody else's Jam, or to/from fastui with `[connect] enabled = false`. The order
-of a shuffled context isn't part of a transfer: the receiver shuffles again.
+of a shuffled context isn't part of a transfer: the receiver shuffles again. From fastui/Fastify
+only the published 80 next tracks of a context come along (core: Rutger505/fastify#25).
 
 Indicator: the bar title says `⇄ on <device>` / `⇄ on Jam · <host> on <device>` while remote,
 `on this computer · <device> playing (c to control)` while local and another device plays.
@@ -119,10 +130,7 @@ fastui follows GitHub `main`; every push to main is a release.
   CARGO_HOME, `~/.cargo`; a cargo config `install.root` isn't read). Afterwards the installed
   binary's commit (hidden `--build-commit`) must equal the fetched one, else it fails. Already up
   to date: says so, exit 0. One at a time (`~/.cache/fastui/update.lock`; a second one waits,
-  then usually finds nothing to do). A running TUI keeps running the old binary, but notices the
-  new build (its binary's mtime, checked every 30 s, then `--build-commit`): a notice plus
-  `new version installed: restart` on the right of the status line. A newer main that isn't
-  installed yet shows nothing.
+  then usually finds nothing to do). A running TUI keeps running the old binary.
 - `fastui update-listen`: the checker, run by the systemd user unit `fastui-update`. Check =
   `git ls-remote` main vs the commit of the installed binary (`<root>/bin/fastui
   --build-commit`). When: at start (failed checks retry after 5 s, doubling up to 5 min, until
@@ -154,8 +162,7 @@ Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `m
   TUI starts with that track paused there (whole queue, shuffle, repeat), play resumes; saved on
   queue changes, pause, every 15 s while playing and on quit, removed when the queue ended
 - Cache (audio `audio/`, covers `covers/`, library snapshots `library/`): `~/.cache/fastui`
-- State: `state.json` (last volume, written a second after it last changed and on quit; wins
-  over the config's `volume` on start), `update.failed` (auto-update)
+- State: `update.failed` (auto-update)
 - Log: `~/.local/state/fastui/fastui.log` (`fastui.log.1` = previous, rotated at 8 MB);
   `stderr.log` next to it catches anything printed to stderr while the TUI runs
 
@@ -173,7 +180,7 @@ log_level = "debug"          # or EnvFilter syntax; RUST_LOG wins
 audio_cache_mb = 8192        # least recently played tracks are evicted beyond it
 normalisation = true         # Spotify's "Normalize volume"
 normalisation_level = "normal"  # quiet (-5 dB), normal, loud (+3 dB)
-volume = 100                 # start volume 0..100 until fastui saved one (state.json)
+volume = 100                 # start volume 0..100
 covers = true                # covers in the TUI
 
 [connect]                    # Spotify Connect receiver (while the TUI runs)
@@ -186,9 +193,7 @@ focus_left = ["<C-h>", "H"]
 ```
 
 Action names: `?` in the TUI lists them with their keys (also `Action` in `src/tui/keys.rs`).
-A key taken by an override is removed from the action that had it. `search` is the local
-search (`/`); global search is `tab_search` (`2`). The old name `filter` still works: its keys
-are added to `search`'s.
+A key taken by an override is removed from the action that had it.
 
 ## Spotify Connect
 
@@ -245,6 +250,8 @@ unlists it. Controlling other devices: "Remote control" above.
   commands (pure, unit-tested) and the long-poll/command glue over the core's
   `connect_watch`/`connect_command`/`jam_*`.
 - **Connect** (`src/connect.rs`): Spotify Connect receiver on top of the controller (above).
+- **MPRIS** (`src/mpris.rs`): `mpris-server` (zbus) on the session bus; calls become the same
+  playback controls as keys, state is synced from the bar every event-loop turn.
 - **TUI** (`src/tui/`): ratatui + crossterm event stream on tokio; redraws on events, 4 fps
   only while playing, idle otherwise. Covers download/decode/encode off the UI thread and are
   cached encoded per size; only visible rows are drawn.

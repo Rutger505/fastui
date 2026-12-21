@@ -173,7 +173,7 @@ fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config, started: Instant) -> 
                 let opts = PlayerOptions {
                     sink,
                     normalisation: config.normalisation.then_some(config.normalisation_level),
-                    volume: fastui::state::start_volume(&paths.state_file(), config.volume),
+                    volume: config.volume,
                 };
                 play(sp, &paths, opts, &uris, seconds, seek_ms).await
             }

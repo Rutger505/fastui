@@ -6,12 +6,13 @@
 //!   every 30 min; runs `fastui update` when main differs from the installed build.
 //! - `fastui setup` ([`setup`]): the systemd user unit running the listener.
 //! - `fastui update-status` ([`status`]).
-//! - Running TUI ([`watch`]): status line asks for a restart once a new build is installed.
+//!
+//! Never `cargo install --git` with a kept target dir: git sources aren't content-fingerprinted,
+//! it reinstalls the old build. Hence the local clone + `--path` (mtime fingerprints).
 
 pub mod listen;
 pub mod push;
 pub mod setup;
-pub mod watch;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

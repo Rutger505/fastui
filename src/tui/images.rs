@@ -103,11 +103,6 @@ impl Images {
         self.row_size = if 2 * fh > 72 { CoverSize::Medium } else { CoverSize::Small };
     }
 
-    /// Covers are drawn (enabled, terminal known).
-    pub fn active(&self) -> bool {
-        self.enabled && self.ready
-    }
-
     pub fn protocol_name(&self) -> String {
         format!("{:?}", self.picker.protocol_type()).to_lowercase()
     }
@@ -184,9 +179,6 @@ impl Images {
 }
 
 fn short(url: &str) -> &str {
-    if url.starts_with("mosaic:") {
-        return "mosaic";
-    }
     url.rsplit('/').next().unwrap_or(url)
 }
 
