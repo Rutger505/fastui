@@ -22,6 +22,7 @@ use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
 use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
 use crate::resume::{self, SavedQueue};
+use crate::state;
 use crate::spotify::Spotify;
 
 /// Network refresh of a page at most this often (R forces it).
@@ -126,6 +127,8 @@ pub struct App {
     pub connect: Option<connect::Receiver>,
     /// Writes the local queue for the next start (None: no player, or tests).
     pub saver: Option<resume::Saver>,
+    /// Writes the local volume for the next start (None: no player, or tests).
+    pub volume_saver: Option<state::VolumeSaver>,
     tx: mpsc::UnboundedSender<Msg>,
     pub keymap: Keymap,
     pub focus: Pane,
@@ -185,6 +188,7 @@ impl App {
             ctl: None,
             connect: None,
             saver: None,
+            volume_saver: None,
             tx,
             keymap,
             focus: Pane::Main,
@@ -527,6 +531,14 @@ impl App {
         }
     }
 
+    /// After every event-loop turn (`force`: on quit): write the local volume once it settled.
+    pub fn save_volume(&mut self, force: bool) {
+        let (Some(ctl), Some(saver)) = (&self.ctl, &mut self.volume_saver) else { return };
+        let now = Instant::now();
+        saver.observe(ctl.player().volume(), now);
+        saver.flush(now, force);
+    }
+
     /// Publish the player state to Spotify Connect when it changed (after every event).
     pub fn sync_connect(&mut self) {
         let position_ms = self.local_position_ms();
@@ -672,6 +684,9 @@ impl App {
             take(s);
         }
         if let Some(t) = self.remote.switch_deadline() {
+            take(t);
+        }
+        if let Some(t) = self.volume_saver.as_ref().and_then(|s| s.deadline()) {
             take(t);
         }
         d

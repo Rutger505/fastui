@@ -33,6 +33,7 @@ use crate::paths::Paths;
 use crate::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use crate::resume;
 use crate::spotify::{self, Spotify};
+use crate::state;
 use app::{App, Msg};
 use images::Images;
 use keys::Keymap;
@@ -82,13 +83,15 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
 
     let t = Instant::now();
     let sink = if opts.null_sink { SinkKind::Null } else { SinkKind::Device };
-    let popts = PlayerOptions { sink, normalisation: config.normalisation.then_some(config.normalisation_level), volume: config.volume };
+    let volume = state::start_volume(&paths.state_file(), config.volume);
+    let popts = PlayerOptions { sink, normalisation: config.normalisation.then_some(config.normalisation_level), volume };
     match Player::start(sp.core().clone(), popts) {
         Ok((player, events)) => {
             app.ctl = Some(Controller::new(sp.clone(), player, events, ShuffleStore::load(paths.shuffle_file())));
             debug!("player started in {} ms ({sink:?})", t.elapsed().as_millis());
             // Before Connect lists us: the first published state is the restored (paused) one.
             app.saver = Some(resume::Saver::new(paths.queue_file()));
+            app.volume_saver = Some(state::VolumeSaver::new(paths.state_file(), volume));
             if let Some(saved) = resume::load(&paths.queue_file()) {
                 app.restore_queue(saved);
             }
@@ -155,6 +158,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
         }
         app.sync_connect();
         app.save_queue(false);
+        app.save_volume(false);
         if app.quit {
             break;
         }
@@ -165,6 +169,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
     }
     info!("quit");
     app.save_queue(true);
+    app.save_volume(true);
     if let Some(r) = app.connect.take() {
         r.shutdown().await;
     }
