@@ -712,4 +712,24 @@ mod tests {
         app.on_msg(Msg::Loaded { key: DataKey::Playlist("p1".into()), result: Ok(playlist()), from_cache: true, ms: 0 }, &mut images);
         assert_eq!(app.top().selected_key().as_deref(), Some("t:cur:2"));
     }
+
+    #[tokio::test]
+    async fn playlist_without_picture_gets_mosaic_of_first_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let info = |image_url: Option<&str>| ContextInfo {
+            context: crate::models::ContextRef::Playlist("p1".into()),
+            title: "P".into(),
+            subtitle: String::new(),
+            image_url: image_url.map(str::to_string),
+        };
+        assert_eq!(app.context_cover(&info(None)), None);
+        let with_cover = |id: &str, cover: &str| crate::models::Track { image_url: Some(cover.into()), ..track(id, id) };
+        let tracks = vec![with_cover("t1", "a"), with_cover("t2", "a"), with_cover("t3", "b"), with_cover("t4", "c"), with_cover("t5", "d")];
+        app.on_msg(Msg::Loaded { key: DataKey::Playlist("p1".into()), result: Ok(Data::Tracks(tracks)), from_cache: false, ms: 0 }, &mut images);
+        assert_eq!(app.context_cover(&info(None)), Some("mosaic:a b c d"));
+        assert_eq!(app.context_cover(&info(Some("uploaded"))), Some("uploaded"));
+        app.on_msg(Msg::Mosaic { playlist_id: "p1".into(), url: Some("e".into()), source: "network" }, &mut images);
+        assert_eq!(app.context_cover(&info(None)), Some("e"));
+    }
 }

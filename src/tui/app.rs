@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
 use super::focus::{self, Dir, Pane};
@@ -17,6 +17,7 @@ use super::keys::{Action, Chord, Code, Feed, Keymap};
 use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, Tab, TrackRole, Want};
 use crate::connect;
 use crate::controller::Controller;
+use crate::covers::mosaic_url;
 use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
@@ -30,10 +31,13 @@ const REFRESH_AFTER: Duration = Duration::from_secs(300);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
 const SEEK_STEP_MS: u64 = 5_000;
 const VOLUME_STEP: u8 = 5;
+const MOSAIC_FETCHES: usize = 4;
 
 pub enum Msg {
     Loaded { key: DataKey, result: Result<Data, String>, from_cache: bool, ms: u64 },
     Cover { key: ImgKey, result: Result<Protocol, String>, ms: u64 },
+    /// First tracks of a playlist without a picture read: its cover (`covers::mosaic_url`).
+    Mosaic { playlist_id: String, url: Option<String>, source: &'static str },
     /// Tracks of a context resolved: play them.
     Play { info: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize> },
     PlayFailed(String),
@@ -157,6 +161,10 @@ pub struct App {
     /// When `status` was last updated (position interpolation).
     pub status_at: Instant,
     pub lyrics: HashMap<String, LyricsState>,
+    /// Covers of playlists without a picture, by playlist id (None: no tracks with covers).
+    pub mosaics: HashMap<String, Option<String>>,
+    mosaics_requested: HashSet<String>,
+    mosaic_fetches: Arc<Semaphore>,
     pub username: Option<String>,
     pub connect_error: Option<String>,
     /// Commit of a newer build installed while running (status line asks for a restart).
@@ -214,6 +222,9 @@ impl App {
             status: Status::default(),
             status_at: Instant::now(),
             lyrics: HashMap::new(),
+            mosaics: HashMap::new(),
+            mosaics_requested: HashSet::new(),
+            mosaic_fetches: Arc::new(Semaphore::new(MOSAIC_FETCHES)),
             username,
             connect_error: None,
             remote: Remote::from_env(),
@@ -316,6 +327,9 @@ impl App {
                 {
                     self.liked = t.iter().map(|t| t.id.clone()).collect();
                 }
+                if let (DataKey::Playlist(id), Data::Tracks(t)) = (&key, &data) {
+                    self.set_mosaic(id.clone(), mosaic_url(t.iter().filter_map(|t| t.image_url.as_deref())), "playlist");
+                }
                 self.data.insert(key.clone(), data);
                 self.rebuild_pages(&key);
             }
@@ -406,6 +420,63 @@ impl App {
         debug!("library filter cleared");
     }
 
+    /// A context row's cover: its own picture, else (playlists) the mosaic of its first tracks.
+    pub fn context_cover<'a>(&'a self, info: &'a ContextInfo) -> Option<&'a str> {
+        if let Some(url) = info.image_url.as_deref() {
+            return Some(url);
+        }
+        match &info.context {
+            ContextRef::Playlist(id) => self.mosaics.get(id)?.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Load the mosaics of these drawn playlists without a picture, once per run: snapshot
+    /// first, then the first tracks from the network unless the whole playlist is cached
+    /// (opening it refreshes that).
+    pub fn want_mosaics(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if !self.mosaics_requested.insert(id.clone()) {
+                continue;
+            }
+            let (sp, tx, permits) = (self.sp.clone(), self.tx.clone(), self.mosaic_fetches.clone());
+            tokio::spawn(async move {
+                let (snap_sp, snap_id) = (sp.clone(), id.clone());
+                let cached = match tokio::task::spawn_blocking(move || snap_sp.cached_playlist_cover_tracks(&snap_id)).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!("playlist {id} cover: snapshot task failed: {e:#}");
+                        None
+                    }
+                };
+                let send = |tracks: &[Track], source| {
+                    let url = mosaic_url(tracks.iter().filter_map(|t| t.image_url.as_deref()));
+                    let _ = tx.send(Msg::Mosaic { playlist_id: id.clone(), url, source });
+                };
+                if let Some((tracks, full)) = &cached {
+                    send(tracks, if *full { "playlist snapshot" } else { "snapshot" });
+                    if *full {
+                        return;
+                    }
+                }
+                let Ok(_permit) = permits.acquire().await else { return };
+                match sp.playlist_cover_tracks(&id).await {
+                    Ok(tracks) => send(&tracks, "network"),
+                    Err(e) => warn!("playlist {id} cover: first tracks failed{}: {e:#}", if cached.is_some() { ", keeping the snapshot" } else { "" }),
+                }
+            });
+        }
+    }
+
+    fn set_mosaic(&mut self, playlist_id: String, url: Option<String>, source: &str) {
+        if self.mosaics.get(&playlist_id) == Some(&url) {
+            return;
+        }
+        debug!("playlist {playlist_id} cover from first tracks ({source}): {}", url.as_deref().unwrap_or("none"));
+        self.mosaics.insert(playlist_id, url);
+        self.dirty = true;
+    }
+
     // --- messages ---
 
     pub fn on_msg(&mut self, msg: Msg, images: &mut super::images::Images) {
@@ -415,6 +486,7 @@ impl App {
                 images.loaded(key, result, ms);
                 self.dirty = true;
             }
+            Msg::Mosaic { playlist_id, url, source } => self.set_mosaic(playlist_id, url, source),
             Msg::Play { info, tracks, start } => self.play(info, tracks, start),
             Msg::PlayFailed(e) => self.notify(e, true),
             Msg::Lyrics { track_id, result } => {
