@@ -143,7 +143,7 @@ impl Spotify {
 
     /// Last remote list merged with our own played contexts.
     pub fn cached_recent(&self) -> Vec<PlayedContext> {
-        merge_played(self.snaps.get("recent_remote").unwrap_or_default(), self.played.items())
+        merge_played(liked_mirrors_as_liked(self.snaps.get("recent_remote").unwrap_or_default()), self.played.items())
     }
 
     /// Spotify's recently-played (any device) with headers, merged with our own.
@@ -179,6 +179,7 @@ impl Spotify {
             })
             .collect();
         debug!("recent: {}/{total} contexts with headers in {} ms", list.len(), t.elapsed().as_millis());
+        let list = liked_mirrors_as_liked(list);
         self.snaps.put("recent_remote", list.clone());
         Ok(merge_played(list, self.played.items()))
     }
@@ -239,27 +240,31 @@ impl Spotify {
 
     /// Followed artists, most recently followed first. The core only lists ids; names/images
     /// come from the artist page (cached per artist, so only new follows cost a lookup).
-    pub async fn followed_artists(&self) -> Result<Vec<Artist>> {
+    /// While lookups run, `progress` gets the list so far with placeholders for pending ids.
+    pub async fn followed_artists(&self, progress: &(dyn Fn(Vec<Artist>) + Send + Sync)) -> Result<Vec<Artist>> {
         let t = Instant::now();
         let ids = self.core.clone().followed_artist_ids().await.context("followed artists")?;
-        let known: HashMap<String, Artist> =
-            self.cached_followed_artists().unwrap_or_default().into_iter().map(|a| (a.id.clone(), a)).collect();
-        let missing: Vec<String> = ids.iter().filter(|id| !known.contains_key(*id)).cloned().collect();
-        let mut fetched: HashMap<String, Artist> = HashMap::new();
+        let mut found: HashMap<String, Option<Artist>> = self
+            .cached_followed_artists()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.id.clone(), Some(a)))
+            .collect();
+        let missing: Vec<String> = ids.iter().filter(|id| !found.contains_key(*id)).cloned().collect();
+        if !missing.is_empty() {
+            info!("followed artists: looking up {} of {} names", missing.len(), ids.len());
+            progress(followed_list(&ids, &found));
+        }
         // 4 at a time: artist pages are a few requests each.
         for chunk in missing.chunks(4) {
             let pages = futures_util::future::join_all(chunk.iter().map(|id| self.artist(id))).await;
             for (id, page) in chunk.iter().zip(pages) {
-                match page {
-                    Ok(p) => {
-                        fetched.insert(id.clone(), p.artist);
-                    }
-                    Err(e) => warn!("followed artist {id}: header failed, left out: {e:#}"),
-                }
+                let artist = page.map(|p| p.artist).inspect_err(|e| warn!("followed artist {id}: header failed, left out: {e:#}")).ok();
+                found.insert(id.clone(), artist);
             }
+            progress(followed_list(&ids, &found));
         }
-        let list: Vec<Artist> =
-            ids.iter().filter_map(|id| known.get(id).or_else(|| fetched.get(id)).cloned()).collect();
+        let list = followed_list(&ids, &found);
         debug!("followed artists: {} ({} looked up) in {} ms", list.len(), missing.len(), t.elapsed().as_millis());
         self.snaps.put("artists", list.clone());
         Ok(list)
@@ -281,6 +286,29 @@ impl Spotify {
             .with_context(|| format!("playlist {id}"))?;
         debug!("playlist {id}: {} tracks in {} ms", list.len(), t.elapsed().as_millis());
         self.snaps.put(&format!("playlist_{id}"), list.clone());
+        Ok(list)
+    }
+
+    /// First tracks of a playlist for its cover mosaic, no network: the full playlist snapshot
+    /// (`true`) or the last [`Self::playlist_cover_tracks`] one (`false`).
+    pub fn cached_playlist_cover_tracks(&self, id: &str) -> Option<(Vec<Track>, bool)> {
+        if let Some(t) = self.cached_playlist(id) {
+            return Some((t, true));
+        }
+        self.snaps.get(&format!("playlist_cover_{id}")).map(|t| (t, false))
+    }
+
+    /// The playlist's first four tracks (cheaper than the whole playlist), for its cover mosaic.
+    pub async fn playlist_cover_tracks(&self, id: &str) -> Result<Vec<Track>> {
+        let t = Instant::now();
+        let list: Vec<Track> = self
+            .core
+            .clone()
+            .playlist_cover_tracks(id.to_string())
+            .await
+            .with_context(|| format!("playlist {id} cover tracks"))?;
+        debug!("playlist {id}: {} cover tracks in {} ms", list.len(), t.elapsed().as_millis());
+        self.snaps.put(&format!("playlist_cover_{id}"), list.clone());
         Ok(list)
     }
 
@@ -401,6 +429,87 @@ impl Spotify {
         Ok(())
     }
 
+    pub async fn playlist_add(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        self.core
+            .clone()
+            .playlist_add(playlist_id.to_string(), vec![track_id.to_string()])
+            .await
+            .with_context(|| format!("add {track_id} to playlist {playlist_id}"))?;
+        info!("added {track_id} to playlist {playlist_id}");
+        Ok(())
+    }
+
+    /// Removes one row: the `occurrence`-th copy (0-based) of the track.
+    pub async fn playlist_remove(&self, playlist_id: &str, track_id: &str, occurrence: u32) -> Result<()> {
+        self.core
+            .clone()
+            .playlist_remove(playlist_id.to_string(), track_id.to_string(), occurrence)
+            .await
+            .with_context(|| format!("remove {track_id} from playlist {playlist_id}"))?;
+        info!("removed {track_id} (copy {occurrence}) from playlist {playlist_id}");
+        Ok(())
+    }
+
+    pub async fn playlist_create(&self, name: &str) -> Result<String> {
+        let id = self.core.clone().playlist_create(name.to_string()).await.with_context(|| format!("create playlist {name:?}"))?;
+        info!("created playlist {id} {name:?}");
+        Ok(id)
+    }
+
+    pub async fn playlist_rename(&self, playlist_id: &str, name: &str) -> Result<()> {
+        self.core
+            .clone()
+            .playlist_rename(playlist_id.to_string(), name.to_string())
+            .await
+            .with_context(|| format!("rename playlist {playlist_id}"))?;
+        info!("renamed playlist {playlist_id} to {name:?}");
+        Ok(())
+    }
+
+    /// Delete an own playlist, unfollow someone else's. Returns whether it was own.
+    pub async fn remove_playlist_from_library(&self, playlist_id: &str) -> Result<bool> {
+        let own = self
+            .core
+            .clone()
+            .remove_from_library(playlist_id.to_string())
+            .await
+            .with_context(|| format!("remove playlist {playlist_id} from the library"))?;
+        info!("{} playlist {playlist_id}", if own { "deleted" } else { "unfollowed" });
+        Ok(own)
+    }
+
+    pub async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()> {
+        self.core
+            .clone()
+            .set_album_saved(album_id.to_string(), saved)
+            .await
+            .with_context(|| format!("{} album {album_id}", if saved { "save" } else { "unsave" }))?;
+        info!("{} album {album_id}", if saved { "saved" } else { "unsaved" });
+        Ok(())
+    }
+
+    pub async fn set_artist_followed(&self, artist_id: &str, follow: bool) -> Result<()> {
+        let core = self.core.clone();
+        let r = if follow { core.follow_artist(artist_id.to_string()).await } else { core.unfollow_artist(artist_id.to_string()).await };
+        r.with_context(|| format!("{} artist {artist_id}", if follow { "follow" } else { "unfollow" }))?;
+        info!("{} artist {artist_id}", if follow { "followed" } else { "unfollowed" });
+        Ok(())
+    }
+
+    /// Which of these playlists contain the track, fresh from the server.
+    pub async fn playlists_containing(&self, playlist_ids: Vec<String>, track_id: &str) -> Result<Vec<String>> {
+        let n = playlist_ids.len();
+        let t = Instant::now();
+        let ids = self
+            .core
+            .clone()
+            .playlists_containing(playlist_ids, track_id.to_string())
+            .await
+            .with_context(|| format!("playlists containing {track_id}"))?;
+        debug!("{track_id} is in {} of {n} playlists ({} ms)", ids.len(), t.elapsed().as_millis());
+        Ok(ids)
+    }
+
     /// Lyrics (word/line synced when available); None when no provider has them. The core
     /// caches per track on disk, so a hit needs no session.
     pub async fn lyrics(&self, track_id: &str) -> Result<Option<Lyrics>> {
@@ -424,5 +533,67 @@ impl Spotify {
     /// Track metadata by id, in order.
     pub async fn tracks(&self, ids: Vec<String>) -> Result<Vec<Track>> {
         self.core.clone().tracks(ids).await.context("track metadata")
+    }
+}
+
+/// `ids` in order: known artists, a placeholder for ids not looked up yet, failed lookups left out.
+fn followed_list(ids: &[String], found: &HashMap<String, Option<Artist>>) -> Vec<Artist> {
+    ids.iter()
+        .filter_map(|id| match found.get(id) {
+            Some(a) => a.clone(),
+            None => Some(Artist::placeholder(id)),
+        })
+        .collect()
+}
+
+/// Spotify-generated copy of Liked Songs (`37i9dQZF1F…`, Liked Songs art; shows up in recently
+/// played when played from some devices): becomes Liked Songs itself, one row per context.
+fn liked_mirrors_as_liked(list: Vec<PlayedContext>) -> Vec<PlayedContext> {
+    let mut out: Vec<PlayedContext> = Vec::with_capacity(list.len());
+    for mut p in list {
+        if matches!(p.info.context, ContextRef::Playlist(_)) && p.info.image_url.as_deref().is_some_and(|u| u.contains("/liked-songs/")) {
+            debug!("recent: {:?} has the Liked Songs art, shown as Liked Songs", p.info.context);
+            p.info = ContextInfo::liked();
+        }
+        if out.iter().any(|o| o.info.context == p.info.context) {
+            continue;
+        }
+        out.push(p);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artist(id: &str) -> Artist {
+        Artist { id: id.into(), name: format!("name {id}"), image_url: None }
+    }
+
+    #[test]
+    fn followed_list_keeps_order_with_placeholders_and_drops_failures() {
+        let ids: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let found = HashMap::from([("a".to_string(), Some(artist("a"))), ("c".to_string(), None), ("d".to_string(), Some(artist("d")))]);
+        let list = followed_list(&ids, &found);
+        assert_eq!(list, vec![artist("a"), Artist::placeholder("b"), artist("d")]);
+        assert!(list[1].is_placeholder());
+        assert_eq!(list[1].info().title, "… b");
+    }
+
+    fn played(context: ContextRef, image: Option<&str>, at: i64) -> PlayedContext {
+        PlayedContext { info: ContextInfo { context, title: "x".into(), subtitle: String::new(), image_url: image.map(Into::into) }, played_at: at }
+    }
+
+    #[test]
+    fn liked_songs_mirror_playlist_becomes_liked_songs() {
+        let list = vec![
+            played(ContextRef::Playlist("37i9dQZF1F5p3rmiWPIYgZ".into()), Some("https://misc.scdn.co/liked-songs/liked-songs-300.png"), 3),
+            played(ContextRef::Playlist("a".into()), Some("https://i.scdn.co/image/ab67706c0000da84aa"), 2),
+            played(ContextRef::Liked, None, 1),
+        ];
+        let out = liked_mirrors_as_liked(list);
+        let got: Vec<(ContextRef, i64)> = out.into_iter().map(|p| (p.info.context, p.played_at)).collect();
+        assert_eq!(got, [(ContextRef::Liked, 3), (ContextRef::Playlist("a".into()), 2)]);
     }
 }

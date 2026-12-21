@@ -8,20 +8,24 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
+use super::edit::{self, Edit, Editor, Removal, Toggle};
 use super::focus::{self, Dir, Pane};
 use super::images::ImgKey;
 use super::keys::{Action, Chord, Code, Feed, Keymap};
 use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, Tab, TrackRole, Want};
 use crate::connect;
 use crate::controller::Controller;
-use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
+use crate::covers::mosaic_url;
+use crate::models::{Album, Artist, ContextInfo, ContextRef, Lyrics, Playlist, Track};
+use crate::mpris;
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
 use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
 use crate::resume::{self, SavedQueue};
+use crate::state;
 use crate::spotify::Spotify;
 
 /// Network refresh of a page at most this often (R forces it).
@@ -29,19 +33,31 @@ const REFRESH_AFTER: Duration = Duration::from_secs(300);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(350);
 const SEEK_STEP_MS: u64 = 5_000;
 const VOLUME_STEP: u8 = 5;
+const MOSAIC_FETCHES: usize = 4;
 
 pub enum Msg {
     Loaded { key: DataKey, result: Result<Data, String>, from_cache: bool, ms: u64 },
+    /// Partial network result while `key` is still loading (shown, not final).
+    Progress { key: DataKey, data: Data },
     Cover { key: ImgKey, result: Result<Protocol, String>, ms: u64 },
+    /// First tracks of a playlist without a picture read: its cover (`covers::mosaic_url`).
+    Mosaic { playlist_id: String, url: Option<String>, source: &'static str },
     /// Tracks of a context resolved: play them.
     Play { info: Option<ContextInfo>, tracks: Vec<Track>, start: Option<usize> },
     PlayFailed(String),
     Lyrics { track_id: String, result: Result<Option<Lyrics>, String> },
     LikeDone { track: Track, liked: bool, result: Result<(), String> },
+    /// A playlist edit ran (`edit::Editor`).
+    Edited { edit: Edit, result: Result<(), String> },
+    /// Which playlists of the add-to-playlist picker already have the track.
+    Containing { track_id: String, result: Result<Vec<String>, String> },
     Connected(Result<String, String>),
     Remote(RemoteMsg),
     /// A Spotify Connect request/event for the local player.
     ConnectRequest(Box<fastify_core::IncomingRequest>),
+    Mpris(mpris::Command),
+    /// `update-listen` installed a build of this commit; this process still runs the old one.
+    UpdateInstalled(String),
 }
 
 /// A playback action, routed to local playback or the remote target (`App::control`).
@@ -98,16 +114,49 @@ impl PickerEntry {
     }
 }
 
+/// The add-to-playlist popup (`A`): the editable playlists for one track.
+pub struct PlaylistPicker {
+    pub track: Track,
+    pub playlists: Vec<Playlist>,
+    pub sel: usize,
+    /// Ids of the playlists that already have the track; None while checking.
+    pub containing: Option<HashSet<String>>,
+}
+
+/// One-line prompt in the status line.
+pub enum Prompt {
+    /// Playlist name: a new playlist, or a new name for `rename`.
+    Name { text: String, rename: Option<Playlist> },
+    /// y runs the edit, any other key cancels.
+    Confirm(Edit),
+}
+
 pub enum LyricsState {
     Loading,
     Ready(Option<Lyrics>),
     Failed(String),
 }
 
+/// Keys overlay: scroll offset and the `/` filter on keys + descriptions.
+#[derive(Debug, Default)]
+pub struct Help {
+    pub scroll: usize,
+    pub filter: String,
+    pub typing: bool,
+}
+
+impl Help {
+    pub fn matches(&self, keys: &str, desc: &str) -> bool {
+        let needle = self.filter.to_lowercase();
+        needle.is_empty() || keys.to_lowercase().contains(&needle) || desc.to_lowercase().contains(&needle)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Search,
     Filter,
+    LibraryFilter,
 }
 
 pub struct Notice {
@@ -121,8 +170,12 @@ pub struct App {
     pub ctl: Option<Controller>,
     /// Spotify Connect receiver (None: disabled or no player).
     pub connect: Option<connect::Receiver>,
+    /// MPRIS on the session bus (None: not started, tests).
+    pub mpris: Option<mpris::Link>,
     /// Writes the local queue for the next start (None: no player, or tests).
     pub saver: Option<resume::Saver>,
+    /// Writes the local volume for the next start (None: no player, or tests).
+    pub volume_saver: Option<state::VolumeSaver>,
     tx: mpsc::UnboundedSender<Msg>,
     pub keymap: Keymap,
     pub focus: Pane,
@@ -130,8 +183,10 @@ pub struct App {
     pub panes: Vec<(Pane, Rect)>,
     pub stack: Vec<Page>,
     pub nav_sel: usize,
+    /// Row in `library_view()`.
     pub lib_sel: usize,
     pub lib_offset: usize,
+    pub lib_filter: Option<String>,
     pub data: HashMap<DataKey, Data>,
     pub loading: HashSet<DataKey>,
     pub errors: HashMap<DataKey, String>,
@@ -144,17 +199,26 @@ pub struct App {
     pub search_due: Option<Instant>,
     pub liked: HashSet<String>,
     pub notice: Option<Notice>,
-    pub help: Option<usize>,
+    pub help: Option<Help>,
     pub status: Status,
     /// When `status` was last updated (position interpolation).
     pub status_at: Instant,
     pub lyrics: HashMap<String, LyricsState>,
+    /// Covers of playlists without a picture, by playlist id (None: no tracks with covers).
+    pub mosaics: HashMap<String, Option<String>>,
+    mosaics_requested: HashSet<String>,
+    mosaic_fetches: Arc<Semaphore>,
     pub username: Option<String>,
     pub connect_error: Option<String>,
+    /// Commit of a newer build installed while running (status line asks for a restart).
+    pub update_installed: Option<String>,
     /// Remote control (Connect devices, Jam): which target the playback keys control.
     pub remote: Remote,
     pub(crate) commander: Option<Commander>,
     pub picker: Option<Picker>,
+    pub(crate) editor: Option<Editor>,
+    pub playlist_picker: Option<PlaylistPicker>,
+    pub prompt: Option<Prompt>,
     /// One jam_get at a time; a cause that came up meanwhile reads again after it.
     jam_reading: bool,
     jam_reread: Option<String>,
@@ -177,7 +241,9 @@ impl App {
             sp,
             ctl: None,
             connect: None,
+            mpris: None,
             saver: None,
+            volume_saver: None,
             tx,
             keymap,
             focus: Pane::Main,
@@ -186,6 +252,7 @@ impl App {
             nav_sel: 0,
             lib_sel: 0,
             lib_offset: 0,
+            lib_filter: None,
             data: HashMap::new(),
             loading: HashSet::new(),
             errors: HashMap::new(),
@@ -197,15 +264,22 @@ impl App {
             search_due: None,
             liked: HashSet::new(),
             notice: None,
+            update_installed: None,
             help: None,
             status: Status::default(),
             status_at: Instant::now(),
             lyrics: HashMap::new(),
+            mosaics: HashMap::new(),
+            mosaics_requested: HashSet::new(),
+            mosaic_fetches: Arc::new(Semaphore::new(MOSAIC_FETCHES)),
             username,
             connect_error: None,
             remote: Remote::from_env(),
             commander: None,
             picker: None,
+            editor: None,
+            playlist_picker: None,
+            prompt: None,
             jam_reading: false,
             jam_reread: None,
             jam_read_failed: false,
@@ -247,6 +321,11 @@ impl App {
         remote::spawn_watch(core.clone(), self.remote_sink());
         remote::spawn_jam_watch(core.clone(), self.remote_sink());
         self.commander = Some(Commander::start(core, self.remote_sink()));
+        self.editor = Some(Editor::start(self.sp.clone(), self.tx.clone()));
+        let tx = self.tx.clone();
+        tokio::spawn(crate::update::watch::watch_installed(move |c| {
+            let _ = tx.send(Msg::UpdateInstalled(c));
+        }));
         self.ensure(DataKey::Recent, false);
         self.ensure(DataKey::Playlists, false);
         // Liked: the ♥ marks and the Liked tab.
@@ -276,7 +355,7 @@ impl App {
         let (sp, tx) = (self.sp.clone(), self.tx.clone());
         tokio::spawn(async move {
             let t = Instant::now();
-            let result = fetch(&sp, &key).await.map_err(|e| format!("{e:#}"));
+            let result = fetch(&sp, &key, &tx).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Loaded { key, result, from_cache: false, ms: now_ms(t) });
         });
         self.dirty = true;
@@ -299,6 +378,9 @@ impl App {
                 {
                     self.liked = t.iter().map(|t| t.id.clone()).collect();
                 }
+                if let (DataKey::Playlist(id), Data::Tracks(t)) = (&key, &data) {
+                    self.set_mosaic(id.clone(), mosaic_url(t.iter().filter_map(|t| t.image_url.as_deref())), "playlist");
+                }
                 self.data.insert(key.clone(), data);
                 self.rebuild_pages(&key);
             }
@@ -316,6 +398,15 @@ impl App {
                 self.notify(format!("{}: {e}", key.label()), true);
             }
         }
+    }
+
+    fn on_progress(&mut self, key: DataKey, data: Data) {
+        if !self.loading.contains(&key) {
+            debug!("{}: progress after the final result, ignored", key.label());
+            return;
+        }
+        self.data.insert(key.clone(), data);
+        self.rebuild_pages(&key);
     }
 
     /// Re-build every open page that shows `key`.
@@ -338,7 +429,7 @@ impl App {
             }
         }
         if *key == DataKey::Playlists {
-            self.lib_sel = self.lib_sel.min(self.library_len().saturating_sub(1));
+            self.lib_sel = self.lib_sel.min(self.library_view().len().saturating_sub(1));
         }
         self.dirty = true;
     }
@@ -347,6 +438,29 @@ impl App {
         match self.data.get(&DataKey::Playlists) {
             Some(Data::Playlists(p)) => p,
             _ => &[],
+        }
+    }
+
+    pub fn saved_albums(&self) -> Option<&[Album]> {
+        match self.data.get(&DataKey::Albums) {
+            Some(Data::Albums(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn followed_artists(&self) -> Option<&[Artist]> {
+        match self.data.get(&DataKey::Artists) {
+            Some(Data::Artists(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// A saved album or followed artist (false while those lists aren't loaded).
+    pub fn in_library(&self, c: &ContextRef) -> bool {
+        match c {
+            ContextRef::Album(id) => self.saved_albums().is_some_and(|l| l.iter().any(|a| a.id == *id)),
+            ContextRef::Artist(id) => self.followed_artists().is_some_and(|l| l.iter().any(|a| a.id == *id)),
+            _ => false,
         }
     }
 
@@ -359,15 +473,104 @@ impl App {
         if i == 0 { ContextInfo::liked() } else { self.library()[i - 1].info() }
     }
 
+    /// Sidebar indices (see `library_len`) that match the library filter.
+    pub fn library_view(&self) -> Vec<usize> {
+        let Some(needle) = self.lib_filter.as_deref().map(str::to_lowercase).filter(|f| !f.is_empty()) else {
+            return (0..self.library_len()).collect();
+        };
+        let lib = self.library();
+        let has = |s: &str| s.to_lowercase().contains(&needle);
+        (0..self.library_len())
+            .filter(|&i| if i == 0 { has("Liked Songs") } else { has(&lib[i - 1].name) || has(&lib[i - 1].owner_name) })
+            .collect()
+    }
+
+    fn library_selected(&self) -> Option<usize> {
+        self.library_view().get(self.lib_sel).copied()
+    }
+
+    /// Keeps the selected entry selected when it's still listed, else the first match.
+    fn refilter_library(&mut self, keep: Option<usize>) {
+        let view = self.library_view();
+        self.lib_sel = keep.and_then(|k| view.iter().position(|&i| i == k)).unwrap_or(0);
+        self.lib_offset = 0;
+    }
+
+    fn clear_library_filter(&mut self) {
+        let keep = self.library_selected();
+        self.lib_filter = None;
+        self.refilter_library(keep);
+        debug!("library filter cleared");
+    }
+
+    /// A context row's cover: its own picture, else (playlists) the mosaic of its first tracks.
+    pub fn context_cover<'a>(&'a self, info: &'a ContextInfo) -> Option<&'a str> {
+        if let Some(url) = info.image_url.as_deref() {
+            return Some(url);
+        }
+        match &info.context {
+            ContextRef::Playlist(id) => self.mosaics.get(id)?.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Load the mosaics of these drawn playlists without a picture, once per run: snapshot
+    /// first, then the first tracks from the network unless the whole playlist is cached
+    /// (opening it refreshes that).
+    pub fn want_mosaics(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if !self.mosaics_requested.insert(id.clone()) {
+                continue;
+            }
+            let (sp, tx, permits) = (self.sp.clone(), self.tx.clone(), self.mosaic_fetches.clone());
+            tokio::spawn(async move {
+                let (snap_sp, snap_id) = (sp.clone(), id.clone());
+                let cached = match tokio::task::spawn_blocking(move || snap_sp.cached_playlist_cover_tracks(&snap_id)).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        warn!("playlist {id} cover: snapshot task failed: {e:#}");
+                        None
+                    }
+                };
+                let send = |tracks: &[Track], source| {
+                    let url = mosaic_url(tracks.iter().filter_map(|t| t.image_url.as_deref()));
+                    let _ = tx.send(Msg::Mosaic { playlist_id: id.clone(), url, source });
+                };
+                if let Some((tracks, full)) = &cached {
+                    send(tracks, if *full { "playlist snapshot" } else { "snapshot" });
+                    if *full {
+                        return;
+                    }
+                }
+                let Ok(_permit) = permits.acquire().await else { return };
+                match sp.playlist_cover_tracks(&id).await {
+                    Ok(tracks) => send(&tracks, "network"),
+                    Err(e) => warn!("playlist {id} cover: first tracks failed{}: {e:#}", if cached.is_some() { ", keeping the snapshot" } else { "" }),
+                }
+            });
+        }
+    }
+
+    fn set_mosaic(&mut self, playlist_id: String, url: Option<String>, source: &str) {
+        if self.mosaics.get(&playlist_id) == Some(&url) {
+            return;
+        }
+        debug!("playlist {playlist_id} cover from first tracks ({source}): {}", url.as_deref().unwrap_or("none"));
+        self.mosaics.insert(playlist_id, url);
+        self.dirty = true;
+    }
+
     // --- messages ---
 
     pub fn on_msg(&mut self, msg: Msg, images: &mut super::images::Images) {
         match msg {
             Msg::Loaded { key, result, from_cache, ms } => self.on_loaded(key, result, from_cache, ms),
+            Msg::Progress { key, data } => self.on_progress(key, data),
             Msg::Cover { key, result, ms } => {
                 images.loaded(key, result, ms);
                 self.dirty = true;
             }
+            Msg::Mosaic { playlist_id, url, source } => self.set_mosaic(playlist_id, url, source),
             Msg::Play { info, tracks, start } => self.play(info, tracks, start),
             Msg::PlayFailed(e) => self.notify(e, true),
             Msg::Lyrics { track_id, result } => {
@@ -398,8 +601,28 @@ impl App {
                     self.notify(e, true);
                 }
             },
+            Msg::Edited { edit, result } => self.on_edited(edit, result),
+            Msg::Containing { track_id, result } => {
+                let Some(p) = self.playlist_picker.as_mut().filter(|p| p.track.id == track_id) else {
+                    debug!("playlists containing {track_id}: picker closed, ignored");
+                    return;
+                };
+                p.containing = Some(match result {
+                    Ok(ids) => ids.into_iter().collect(),
+                    Err(e) => {
+                        warn!("which playlists have {track_id}: {e}");
+                        HashSet::new()
+                    }
+                });
+                self.dirty = true;
+            }
             Msg::Remote(m) => self.on_remote(m),
             Msg::ConnectRequest(req) => self.on_connect_request(*req),
+            Msg::Mpris(cmd) => self.on_mpris(cmd),
+            Msg::UpdateInstalled(commit) => {
+                self.notify(format!("new version installed ({}): restart fastui to use it", crate::update::short(&commit)), false);
+                self.update_installed = Some(commit);
+            }
             Msg::Connected(r) => {
                 match r {
                     Ok(u) => {
@@ -446,6 +669,39 @@ impl App {
         self.dirty = true;
     }
 
+    // --- MPRIS ---
+
+    fn on_mpris(&mut self, cmd: mpris::Command) {
+        let Some(link) = &self.mpris else { return };
+        let controls = mpris::controls(&cmd, &link.state(), self.position_ms());
+        if controls.is_empty() {
+            debug!("mpris {cmd:?}: nothing to do");
+            return;
+        }
+        info!("mpris {cmd:?}");
+        for c in controls {
+            self.control_from(c, mpris::SOURCE);
+        }
+    }
+
+    /// Hand what the bar shows to MPRIS (after every event): getters, PropertiesChanged, Seeked.
+    pub fn sync_mpris(&mut self) {
+        let Some(previous) = self.mpris.as_ref().map(|l| l.state().status) else { return };
+        let p = self.playback();
+        let state = mpris::State {
+            status: mpris::playback_status(&p.state, previous),
+            track: self.current_track(),
+            duration_ms: p.duration_ms,
+            volume: p.volume,
+            shuffle: p.shuffle,
+            repeat: p.repeat,
+        };
+        let snapshot = mpris::Snapshot { state, position_ms: self.position_ms(), at: Instant::now() };
+        if let Some(link) = &mut self.mpris {
+            link.sync(snapshot);
+        }
+    }
+
     // --- resume (last queue across restarts) ---
 
     /// Startup: the saved queue back, its track paused at the saved position. Shown as paused
@@ -478,6 +734,14 @@ impl App {
         if let Some(why) = why {
             saver.write(ctl.persist(), &self.status.state, pos, now, why);
         }
+    }
+
+    /// After every event-loop turn (`force`: on quit): write the local volume once it settled.
+    pub fn save_volume(&mut self, force: bool) {
+        let (Some(ctl), Some(saver)) = (&self.ctl, &mut self.volume_saver) else { return };
+        let now = Instant::now();
+        saver.observe(ctl.player().volume(), now);
+        saver.flush(now, force);
     }
 
     /// Publish the player state to Spotify Connect when it changed (after every event).
@@ -625,6 +889,9 @@ impl App {
             take(s);
         }
         if let Some(t) = self.remote.switch_deadline() {
+            take(t);
+        }
+        if let Some(t) = self.volume_saver.as_ref().and_then(|s| s.deadline()) {
             take(t);
         }
         d
@@ -815,6 +1082,26 @@ impl App {
 
     // --- search ---
 
+    /// `/`: search within the focused pane; on the Search tab that's its search box.
+    fn search_here(&mut self) {
+        match self.focus {
+            Pane::Library => {
+                debug!("filter library");
+                self.input = Some(Input::LibraryFilter);
+                self.lib_filter.get_or_insert_with(String::new);
+            }
+            Pane::Main if self.top().kind == PageKind::Tab(Tab::Search) => self.start_search_input(),
+            Pane::Main if self.top().kind == PageKind::NowPlaying => debug!("search ignored: now playing has no list"),
+            Pane::Main => {
+                debug!("filter {}", self.top().title());
+                self.input = Some(Input::Filter);
+                self.top_mut().filter.get_or_insert_with(String::new);
+            }
+            p => debug!("search ignored: {p:?} pane has no list"),
+        }
+        self.keymap.clear_pending();
+    }
+
     fn start_search_input(&mut self) {
         if self.root_tab() != Tab::Search || self.stack.len() > 1 {
             self.switch_tab(Tab::Search);
@@ -859,12 +1146,20 @@ impl App {
             self.help_key(ch);
             return;
         }
+        if self.prompt.is_some() {
+            self.prompt_key(ch);
+            return;
+        }
         if let Some(mode) = self.input {
             self.input_key(mode, ch);
             return;
         }
         if self.picker.is_some() {
             self.picker_key(ch);
+            return;
+        }
+        if self.playlist_picker.is_some() {
+            self.playlist_picker_key(ch);
             return;
         }
         match self.keymap.feed(ch) {
@@ -874,14 +1169,52 @@ impl App {
     }
 
     fn help_key(&mut self, ch: Chord) {
-        let a = self.keymap.lookup(ch);
-        let scroll = self.help.unwrap_or(0);
-        match a {
-            Some(Action::Down) => self.help = Some(scroll + 1),
-            Some(Action::Up) => self.help = Some(scroll.saturating_sub(1)),
-            Some(Action::HalfPageDown | Action::PageDown) => self.help = Some(scroll + 10),
-            Some(Action::HalfPageUp | Action::PageUp) => self.help = Some(scroll.saturating_sub(10)),
-            Some(Action::Help | Action::Cancel | Action::Quit | Action::Back) => self.help = None,
+        let Some(help) = self.help.as_mut() else { return };
+        let editing_ctrl = ch.ctrl && matches!(ch.code, Code::Char('w') | Code::Char('u'));
+        if help.typing && (!(ch.ctrl || ch.alt) || editing_ctrl) {
+            match ch.code {
+                Code::Esc => {
+                    help.filter.clear();
+                    help.typing = false;
+                }
+                Code::Enter | Code::Down | Code::Up | Code::Tab => help.typing = false,
+                Code::Backspace => {
+                    if help.filter.pop().is_none() {
+                        help.typing = false;
+                    }
+                }
+                Code::Char('w') if ch.ctrl => {
+                    let trimmed = help.filter.trim_end().len();
+                    let cut = help.filter[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
+                    help.filter.truncate(cut);
+                }
+                Code::Char('u') if ch.ctrl => help.filter.clear(),
+                Code::Char(c) => help.filter.push(c),
+                _ => {}
+            }
+            help.scroll = 0;
+            if !help.typing {
+                debug!(filter = %help.filter, "help filter set");
+            }
+            return;
+        }
+        help.typing = false;
+        match self.keymap.lookup(ch) {
+            Some(Action::Down) => help.scroll += 1,
+            Some(Action::Up) => help.scroll = help.scroll.saturating_sub(1),
+            Some(Action::HalfPageDown | Action::PageDown) => help.scroll += 10,
+            Some(Action::HalfPageUp | Action::PageUp) => help.scroll = help.scroll.saturating_sub(10),
+            Some(Action::Search) => {
+                help.typing = true;
+                help.filter.clear();
+                help.scroll = 0;
+            }
+            Some(Action::Cancel) if !help.filter.is_empty() => {
+                help.filter.clear();
+                help.scroll = 0;
+            }
+            Some(Action::Help | Action::Cancel | Action::Back) => self.help = None,
+            Some(Action::Quit) => self.quit = true,
             Some(a @ (Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight)) => {
                 self.help = None;
                 self.act(a);
@@ -901,9 +1234,11 @@ impl App {
             }
             return;
         }
+        let lib_keep = self.library_selected();
         let text = match mode {
             Input::Search => &mut self.search_text,
             Input::Filter => self.stack.last_mut().expect("stack").filter.get_or_insert_with(String::new),
+            Input::LibraryFilter => self.lib_filter.get_or_insert_with(String::new),
         };
         let mut changed = false;
         match ch.code {
@@ -924,16 +1259,14 @@ impl App {
                 return;
             }
             Code::Backspace => {
-                if text.pop().is_none() && mode == Input::Filter {
+                if text.pop().is_none() && mode != Input::Search {
                     self.leave_input(mode, true);
                     return;
                 }
                 changed = true;
             }
             Code::Char('w') if ch.ctrl => {
-                let trimmed = text.trim_end().len();
-                let cut = text[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
-                text.truncate(cut);
+                cut_word(text);
                 changed = true;
             }
             Code::Char('u') if ch.ctrl => {
@@ -953,18 +1286,22 @@ impl App {
                     self.search_due = (n >= 2).then(|| Instant::now() + SEARCH_DEBOUNCE);
                 }
                 Input::Filter => self.top_mut().refilter(),
+                Input::LibraryFilter => self.refilter_library(lib_keep),
             }
         }
     }
 
     fn leave_input(&mut self, mode: Input, cancel: bool) {
         self.input = None;
-        if mode == Input::Filter && cancel {
-            let p = self.top_mut();
-            p.filter = None;
-            p.refilter();
-        } else if mode == Input::Filter && self.top().filter.as_deref() == Some("") {
-            self.top_mut().filter = None;
+        match mode {
+            Input::Filter if cancel => {
+                let p = self.top_mut();
+                p.filter = None;
+                p.refilter();
+            }
+            Input::Filter if self.top().filter.as_deref() == Some("") => self.top_mut().filter = None,
+            Input::LibraryFilter if cancel || self.lib_filter.as_deref() == Some("") => self.clear_library_filter(),
+            _ => {}
         }
         self.dirty = true;
     }
@@ -992,13 +1329,7 @@ impl App {
                 }
             }
             PlaySelected => self.play_selected(),
-            Search => self.start_search_input(),
-            Filter => {
-                if self.focus == Pane::Main && self.top().kind != PageKind::NowPlaying {
-                    self.input = Some(Input::Filter);
-                    self.top_mut().filter.get_or_insert_with(String::new);
-                }
-            }
+            Search => self.search_here(),
             PlayPause => self.control(Control::PlayPause),
             Next => self.control(Control::Next),
             Previous => self.control(Control::Previous),
@@ -1009,16 +1340,20 @@ impl App {
             Shuffle => self.control(Control::Shuffle),
             Repeat => self.control(Control::Repeat),
             AddToQueue => self.add_selected_to_queue(),
-            RemoveFromQueue => self.remove_selected_from_queue(),
+            Remove => self.remove_selected(),
+            AddToPlaylist => self.open_playlist_picker(),
+            NewPlaylist => {
+                debug!("new playlist: asking for the name");
+                self.prompt = Some(Prompt::Name { text: String::new(), rename: None });
+            }
+            RenamePlaylist => self.rename_playlist(),
             Devices => self.open_picker(),
             Like => match self.current_track() {
                 Some(t) => self.toggle_like(t),
                 None => self.notify("nothing playing".into(), false),
             },
-            LikeSelected => match self.selected_track() {
-                Some(t) => self.toggle_like(t),
-                None => self.notify("select a track to like".into(), false),
-            },
+            LikeSelected => self.toggle_selected(),
+            SavePage => self.save_page(),
             NowPlaying => self.toggle_now_playing(),
             GoAlbum => self.go_album(),
             GoArtist => self.go_artist(),
@@ -1031,19 +1366,23 @@ impl App {
             },
             Refresh => self.refresh(),
             TabHome => self.switch_tab(Tab::Home),
-            TabSearch => self.switch_tab(Tab::Search),
+            TabSearch => self.start_search_input(),
             TabLiked => self.switch_tab(Tab::Liked),
             TabPlaylists => self.switch_tab(Tab::Playlists),
             TabAlbums => self.switch_tab(Tab::Albums),
             TabArtists => self.switch_tab(Tab::Artists),
             TabMadeForYou => self.switch_tab(Tab::MadeForYou),
             TabQueue => self.switch_tab(Tab::Queue),
-            Help => self.help = Some(0),
+            Help => self.help = Some(self::Help::default()),
             Cancel => {
-                if self.focus == Pane::Main && self.top().filter.is_some() {
+                if self.top().kind == PageKind::NowPlaying {
+                    self.toggle_now_playing();
+                } else if self.focus == Pane::Main && self.top().filter.is_some() {
                     let p = self.top_mut();
                     p.filter = None;
                     p.refilter();
+                } else if self.focus == Pane::Library && self.lib_filter.is_some() {
+                    self.clear_library_filter();
                 }
                 self.notice = None;
             }
@@ -1088,7 +1427,7 @@ impl App {
                 }
             }
             Pane::Nav => self.nav_sel = clamp_move(self.nav_sel, delta, Tab::ALL.len()),
-            Pane::Library => self.lib_sel = clamp_move(self.lib_sel, delta, self.library_len()),
+            Pane::Library => self.lib_sel = clamp_move(self.lib_sel, delta, self.library_view().len()),
             Pane::Player => {}
         }
     }
@@ -1098,7 +1437,8 @@ impl App {
             Pane::Nav => self.switch_tab(Tab::ALL[self.nav_sel]),
             Pane::Library => {
                 self.last_side = Pane::Library;
-                let info = self.library_info(self.lib_sel);
+                let Some(i) = self.library_selected() else { return };
+                let info = self.library_info(i);
                 self.open_context(info, true, None);
             }
             Pane::Player => self.toggle_now_playing(),
@@ -1201,28 +1541,33 @@ impl App {
 
     // --- control target: local playback or a remote device/Jam ---
 
-    /// Every playback action goes through here: local playback, or the remote target.
     pub fn control(&mut self, c: Control) {
+        self.control_from(c, "key");
+    }
+
+    /// Every playback action goes through here (keys, MPRIS): local playback, or the remote
+    /// target. `source` ends up in the playback logs.
+    pub fn control_from(&mut self, c: Control, source: &'static str) {
         if let Some(to) = self.remote.switching() {
             let n = format!("switching to {to}, one moment");
-            debug!("playback key refused: {n}");
+            debug!("playback {c:?} ({source}) refused: {n}");
             self.notify(n, false);
             return;
         }
         if self.remote.is_remote() {
-            self.control_remote(c);
+            self.control_remote(c, source);
         } else {
-            self.control_local(c);
+            self.control_local(c, source);
         }
         self.refresh_queue_page();
         self.dirty = true;
     }
 
-    fn control_local(&mut self, c: Control) {
+    fn control_local(&mut self, c: Control, source: &'static str) {
         match c {
-            Control::PlayPause => return self.play_pause(),
-            Control::SeekBy(d) => return self.seek(d),
-            Control::VolumeBy(d) => return self.volume(d),
+            Control::PlayPause => return self.play_pause(source),
+            Control::SeekBy(d) => return self.seek(d, source),
+            Control::VolumeBy(d) => return self.volume(d, source),
             _ => {}
         }
         let Some(ctl) = &mut self.ctl else {
@@ -1231,15 +1576,15 @@ impl App {
         };
         match c {
             Control::PlayPause | Control::SeekBy(_) | Control::VolumeBy(_) => unreachable!("handled above"),
-            Control::Next => ctl.next("key"),
-            Control::Previous => ctl.previous("key"),
+            Control::Next => ctl.next(source),
+            Control::Previous => ctl.previous(source),
             Control::Shuffle => {
-                ctl.toggle_shuffle();
+                ctl.toggle_shuffle(source);
                 let on = ctl.queue.shuffle();
                 self.notify(format!("shuffle {}", if on { "on" } else { "off" }), false);
             }
             Control::Repeat => {
-                let r = ctl.cycle_repeat();
+                let r = ctl.cycle_repeat(source);
                 self.notify(format!("repeat {}", format!("{r:?}").to_lowercase()), false);
             }
             Control::Queue(t) => {
@@ -1247,7 +1592,7 @@ impl App {
                 self.notify(format!("queued {}", t.title), false);
             }
             Control::Play { info, tracks, start } => {
-                ctl.play_context(info.clone(), tracks, start, "key");
+                ctl.play_context(info.clone(), tracks, start, source);
                 if info.is_some() {
                     // Played contexts lead Home's list right away.
                     let recent = self.sp.cached_recent();
@@ -1255,9 +1600,9 @@ impl App {
                     self.rebuild_pages(&DataKey::Recent);
                 }
             }
-            Control::PlayItem(TrackRole::Current) => ctl.player().seek(0, "key"),
-            Control::PlayItem(TrackRole::Queued(i)) => ctl.play_queued(i, "key"),
-            Control::PlayItem(TrackRole::Upcoming(i)) => ctl.skip_to_context(i, "key"),
+            Control::PlayItem(TrackRole::Current) => ctl.player().seek(0, source),
+            Control::PlayItem(TrackRole::Queued(i)) => ctl.play_queued(i, source),
+            Control::PlayItem(TrackRole::Upcoming(i)) => ctl.skip_to_context(i, source),
             Control::RemoveItem(TrackRole::Queued(i)) => ctl.remove_queued(i),
             Control::PlayItem(role) | Control::RemoveItem(role) => {
                 debug!("{role:?} isn't a local queue row (the page changed), ignored");
@@ -1266,7 +1611,7 @@ impl App {
         }
     }
 
-    fn control_remote(&mut self, c: Control) {
+    fn control_remote(&mut self, c: Control, source: &'static str) {
         use remote::Action as A;
         let a = match c {
             Control::PlayPause => A::PlayPause,
@@ -1297,7 +1642,7 @@ impl App {
                     self.notify(format!("{} on {}", out.label, out.to), false);
                 }
                 match &self.commander {
-                    Some(c) => c.send(out),
+                    Some(c) => c.send(out, source),
                     None => {
                         warn!("remote {} not sent: no command worker (not connected)", out.label);
                         self.remote.command_done(Err("not connected".into()), &out.label);
@@ -1305,7 +1650,7 @@ impl App {
                 }
             }
             Err(e) => {
-                debug!("remote command refused: {e}");
+                debug!("remote command ({source}) refused: {e}");
                 self.notify(e, false);
             }
         }
@@ -1574,7 +1919,8 @@ impl App {
                     self.pick(e);
                 }
             }
-            Some(Action::Cancel | Action::Back | Action::Devices | Action::Quit) => self.picker = None,
+            Some(Action::Cancel | Action::Back | Action::Devices) => self.picker = None,
+            Some(Action::Quit) => self.quit = true,
             _ => {}
         }
     }
@@ -1630,7 +1976,10 @@ impl App {
     /// one when the context shuffles).
     fn play_selected(&mut self) {
         let info = match self.focus {
-            Pane::Library => self.library_info(self.lib_sel),
+            Pane::Library => match self.library_selected() {
+                Some(i) => self.library_info(i),
+                None => return,
+            },
             Pane::Main => match self.top().selected().cloned() {
                 Some(Item::Context { info, .. }) => info,
                 Some(Item::Track { track, role, .. }) => return self.play_track(track, role),
@@ -1677,36 +2026,37 @@ impl App {
         }
     }
 
-    fn play_pause(&mut self) {
+    fn play_pause(&mut self, source: &'static str) {
         let Some(ctl) = &mut self.ctl else { return };
         match self.status.state {
-            PlayState::Playing => ctl.player().pause("key"),
-            PlayState::Paused => ctl.player().resume("key"),
-            PlayState::Loading => {}
+            PlayState::Playing => ctl.player().pause(source),
+            PlayState::Paused => ctl.player().resume(source),
+            PlayState::Loading => debug!("play/pause ({source}) ignored: track still loading"),
             PlayState::Stopped => {
-                if !ctl.replay_current("key") {
+                if !ctl.replay_current(source) {
                     self.notify("nothing to play: pick a track or press P on a playlist".into(), false);
                 }
             }
         }
     }
 
-    fn seek(&mut self, delta: i64) {
+    fn seek(&mut self, delta: i64, source: &'static str) {
         let Some(ctl) = &self.ctl else { return };
         if self.status.track_id.is_none() {
             return;
         }
         let pos = (self.position_ms() as i64 + delta).max(0) as u64;
         let pos = if self.status.duration_ms > 0 { pos.min(self.status.duration_ms.saturating_sub(500)) } else { pos };
-        ctl.player().seek(pos, "key");
+        ctl.player().seek(pos, source);
         self.status.position_ms = pos;
         self.status_at = Instant::now();
     }
 
-    fn volume(&mut self, delta: i16) {
+    fn volume(&mut self, delta: i16, source: &'static str) {
         let Some(ctl) = &self.ctl else { return };
         let v = (ctl.player().volume() as i16 + delta).clamp(0, 100) as u8;
         ctl.player().set_volume(v);
+        info!("volume {v}% ({source})");
         self.notify(format!("volume {v}%"), false);
     }
 
@@ -1717,10 +2067,234 @@ impl App {
         }
     }
 
-    fn remove_selected_from_queue(&mut self) {
-        match self.top().selected().cloned() {
-            Some(Item::Track { role: role @ (TrackRole::Queued(_) | TrackRole::RemoteNext(_)), .. }) => self.control(Control::RemoveItem(role)),
-            _ => self.notify("only queued tracks can be removed (Queue page)".into(), false),
+    /// `d`: what it removes depends on the page (`edit::removal`).
+    fn remove_selected(&mut self) {
+        let user = self.username.as_deref();
+        let r = match self.focus {
+            Pane::Library => match self.library_playlist() {
+                Some(p) => edit::drop_playlist(&p, user).map(Removal::Edit),
+                None => Err("select a playlist to remove it".into()),
+            },
+            Pane::Main => {
+                let p = self.top();
+                edit::removal(&p.kind, p.selected(), &p.tracks, self.library(), user)
+            }
+            _ => Err("nothing to remove here".into()),
+        };
+        match r {
+            Ok(Removal::Queue(role)) => self.control(Control::RemoveItem(role)),
+            Ok(Removal::Edit(e)) => self.request(e),
+            Err(e) => {
+                debug!("remove refused: {e}");
+                self.notify(e, false);
+            }
+        }
+    }
+
+    // --- playlist edits ---
+
+    /// The selected Library pane playlist (not Liked Songs).
+    fn library_playlist(&self) -> Option<Playlist> {
+        let i = self.library_selected().filter(|&i| i > 0)?;
+        self.library().get(i - 1).cloned()
+    }
+
+    /// The playlist `e` renames: the selected Library/Playlists tab row, else the open page.
+    fn rename_target(&self) -> Option<Playlist> {
+        let ctx = match self.focus {
+            Pane::Library => return self.library_playlist(),
+            Pane::Main => match (&self.top().kind, self.top().selected()) {
+                (PageKind::Tab(Tab::Playlists), Some(Item::Context { info, .. })) | (PageKind::Context(info), _) => &info.context,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let ContextRef::Playlist(id) = ctx else { return None };
+        self.library().iter().find(|p| p.id == *id).cloned()
+    }
+
+    fn rename_playlist(&mut self) {
+        let Some(p) = self.rename_target() else {
+            self.notify("select or open one of your playlists to rename it".into(), false);
+            return;
+        };
+        match edit::check_rename(&p, self.username.as_deref()) {
+            Ok(()) => {
+                debug!("rename playlist {}: asking for the name", p.id);
+                self.prompt = Some(Prompt::Name { text: p.name.clone(), rename: Some(p) });
+            }
+            Err(e) => {
+                debug!("rename refused: {e}");
+                self.notify(e, false);
+            }
+        }
+    }
+
+    fn open_playlist_picker(&mut self) {
+        let Some(track) = self.target_track() else {
+            self.notify("select or play a track to add it to a playlist".into(), false);
+            return;
+        };
+        if self.username.is_none() {
+            self.notify(edit::NO_USER.into(), false);
+            return;
+        }
+        let playlists = edit::editable(self.library(), self.username.as_deref());
+        if playlists.is_empty() {
+            self.notify("no playlists you can add to: N creates one".into(), false);
+            return;
+        }
+        debug!("add {} to a playlist: {} editable", track.id, playlists.len());
+        if let Some(e) = &self.editor {
+            e.containing(track.id.clone(), playlists.iter().map(|p| p.id.clone()).collect());
+        }
+        self.playlist_picker = Some(PlaylistPicker { track, playlists, sel: 0, containing: None });
+    }
+
+    fn playlist_picker_key(&mut self, ch: Chord) {
+        let Some(p) = &mut self.playlist_picker else { return };
+        let last = p.playlists.len().saturating_sub(1);
+        match self.keymap.lookup(ch) {
+            Some(Action::Down) => p.sel = (p.sel + 1).min(last),
+            Some(Action::Up) => p.sel = p.sel.saturating_sub(1),
+            Some(Action::HalfPageDown | Action::PageDown) => p.sel = (p.sel + 10).min(last),
+            Some(Action::HalfPageUp | Action::PageUp) => p.sel = p.sel.saturating_sub(10),
+            Some(Action::Top) => p.sel = 0,
+            Some(Action::Bottom) => p.sel = last,
+            Some(Action::Activate | Action::Open) => self.pick_playlist(),
+            Some(Action::Cancel | Action::Back | Action::AddToPlaylist) => self.playlist_picker = None,
+            Some(Action::Quit) => self.quit = true,
+            _ => {}
+        }
+    }
+
+    fn pick_playlist(&mut self) {
+        let Some(p) = self.playlist_picker.take() else { return };
+        let Some(pl) = p.playlists.get(p.sel) else { return };
+        if p.containing.as_ref().is_some_and(|c| c.contains(&pl.id)) {
+            debug!("{} is already in playlist {}, not added", p.track.id, pl.id);
+            self.notify(format!("{} is already in {}", p.track.title, pl.name), false);
+            return;
+        }
+        self.submit(Edit::Add { playlist_id: pl.id.clone(), playlist: pl.name.clone(), track_id: p.track.id.clone(), title: p.track.title.clone() });
+    }
+
+    fn prompt_key(&mut self, ch: Chord) {
+        if ch.ctrl && self.keymap.lookup(ch) == Some(Action::Quit) {
+            self.quit = true;
+            return;
+        }
+        match &mut self.prompt {
+            None => {}
+            Some(Prompt::Confirm(_)) => {
+                let Some(Prompt::Confirm(edit)) = self.prompt.take() else { return };
+                if ch == Chord::plain('y') {
+                    self.submit(edit);
+                } else {
+                    debug!("{} cancelled", edit.what());
+                    self.notify("cancelled".into(), false);
+                }
+            }
+            Some(Prompt::Name { text, .. }) => match ch.code {
+                Code::Esc => {
+                    debug!("playlist name prompt cancelled");
+                    self.prompt = None;
+                }
+                Code::Enter => self.submit_name(),
+                Code::Backspace => {
+                    text.pop();
+                }
+                Code::Char('w') if ch.ctrl => cut_word(text),
+                Code::Char('u') if ch.ctrl => text.clear(),
+                Code::Char(c) if !ch.ctrl && !ch.alt => text.push(c),
+                _ => {}
+            },
+        }
+    }
+
+    fn submit_name(&mut self) {
+        let Some(Prompt::Name { text, rename }) = self.prompt.take() else { return };
+        let name = text.trim().to_string();
+        if name.is_empty() {
+            debug!("playlist name prompt: empty name, still asking");
+            self.prompt = Some(Prompt::Name { text, rename });
+            return;
+        }
+        match rename {
+            None => self.submit(Edit::Create { name }),
+            Some(p) if p.name == name => debug!("rename playlist {}: same name, nothing to do", p.id),
+            Some(p) => self.submit(Edit::Rename { playlist_id: p.id, from: p.name, name }),
+        }
+    }
+
+    /// An edit the user asked for: asks y/n first when it needs that.
+    fn request(&mut self, edit: Edit) {
+        if edit.confirm().is_some() {
+            debug!("{}: asking first", edit.what());
+            self.prompt = Some(Prompt::Confirm(edit));
+        } else {
+            self.submit(edit);
+        }
+    }
+
+    fn submit(&mut self, edit: Edit) {
+        let Some(editor) = self.editor.clone() else {
+            warn!("{} not sent: no edit worker (not connected)", edit.what());
+            self.notify(format!("{} failed: not connected", edit.what()), true);
+            return;
+        };
+        self.notify(format!("{}…", edit.what()), false);
+        editor.write(edit);
+    }
+
+    fn on_edited(&mut self, edit: Edit, result: Result<(), String>) {
+        if let Err(e) = result {
+            self.notify(format!("{} failed: {e}", edit.what()), true);
+            return;
+        }
+        self.notify(edit.done(), false);
+        if let Edit::Drop { playlist_id, .. } = &edit
+            && self.stack.iter().any(|p| p.data_key() == Some(DataKey::Playlist(playlist_id.clone())))
+        {
+            debug!("playlist {playlist_id} left the library: its page closes");
+            self.switch_tab(Tab::Playlists);
+        }
+        for key in edit.refresh() {
+            if key == DataKey::Playlists || self.data.contains_key(&key) {
+                self.ensure(key, true);
+            }
+        }
+    }
+
+    /// X: like the selected track, save/follow the selected album/artist (or the page's).
+    fn toggle_selected(&mut self) {
+        if self.focus != Pane::Main {
+            self.notify("select a track, album or artist".into(), false);
+            return;
+        }
+        let page = self.top();
+        let toggle = edit::toggle(&page.kind, page.selected(), self.saved_albums(), self.followed_artists());
+        self.apply_toggle(toggle);
+    }
+
+    /// S: save/follow the open album/artist page, else the selected album/artist row.
+    fn save_page(&mut self) {
+        let page = self.top();
+        let item = if self.focus == Pane::Main { page.selected() } else { None };
+        let toggle = edit::save_page(&page.kind, item, self.saved_albums(), self.followed_artists());
+        self.apply_toggle(toggle);
+    }
+
+    fn apply_toggle(&mut self, toggle: Result<Toggle, String>) {
+        match toggle {
+            Ok(Toggle::Like(t)) => self.toggle_like(t),
+            Ok(Toggle::Edit(e)) => self.request(e),
+            Ok(Toggle::Unknown(key)) => {
+                debug!("X: {} not loaded yet, nothing toggled", key.label());
+                self.notify(format!("{} not loaded yet: try again in a moment", key.label()), false);
+                self.ensure(key, false);
+            }
+            Err(e) => self.notify(e, false),
         }
     }
 
@@ -1738,6 +2312,12 @@ impl App {
             let _ = tx.send(Msg::LikeDone { track, liked, result });
         });
     }
+}
+
+fn cut_word(text: &mut String) {
+    let trimmed = text.trim_end().len();
+    let cut = text[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
+    text.truncate(cut);
 }
 
 fn clamp_move(sel: usize, delta: isize, len: usize) -> usize {
@@ -1777,13 +2357,18 @@ fn cached(sp: &Spotify, key: &DataKey) -> Option<Data> {
     })
 }
 
-async fn fetch(sp: &Spotify, key: &DataKey) -> anyhow::Result<Data> {
+async fn fetch(sp: &Spotify, key: &DataKey, tx: &mpsc::UnboundedSender<Msg>) -> anyhow::Result<Data> {
     Ok(match key {
         DataKey::Recent => Data::Recent(sp.recent().await?),
         DataKey::Liked => Data::Tracks(sp.liked().await?),
         DataKey::Playlists => Data::Playlists(sp.playlists().await?),
         DataKey::Albums => Data::Albums(sp.saved_albums().await?),
-        DataKey::Artists => Data::Artists(sp.followed_artists().await?),
+        DataKey::Artists => {
+            let progress = |list| {
+                let _ = tx.send(Msg::Progress { key: DataKey::Artists, data: Data::Artists(list) });
+            };
+            Data::Artists(sp.followed_artists(&progress).await?)
+        }
         DataKey::MadeForYou => Data::Playlists(sp.made_for_you().await?),
         DataKey::Playlist(id) => Data::Tracks(sp.playlist(id).await?),
         DataKey::Album(id) => Data::Album(sp.album(id).await?),
