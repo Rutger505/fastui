@@ -280,8 +280,8 @@ actions! {
     TabMadeForYou "tab_made_for_you" "Made For You" ["7"];
     TabQueue "tab_queue" "Queue" ["8"];
     Help "help" "Help (this list)" ["?"];
-    Cancel "cancel" "Close overlay / leave input / clear filter" ["<Esc>"];
-    Quit "quit" "Quit" ["q", "<C-c>"];
+    Cancel "cancel" "Close view/overlay, leave input, clear filter" ["<Esc>", "q"];
+    Quit "quit" "Quit" ["<C-c>"];
 }
 
 /// Old `[keys]` names, still accepted: their keys are added to the action's (default or
@@ -472,6 +472,13 @@ mod tests {
     }
 
     #[test]
+    fn q_cancels_and_only_ctrl_c_quits() {
+        let mut km = Keymap::defaults();
+        assert_eq!(km.feed(Chord::plain('q')), Feed::Action(Action::Cancel));
+        assert_eq!(km.feed(ctrl('c')), Feed::Action(Action::Quit));
+    }
+
+    #[test]
     fn old_filter_name_adds_keys_to_search() {
         let mut o = BTreeMap::new();
         o.insert("filter".to_string(), vec!["F".to_string()]);
@@ -490,7 +497,7 @@ mod tests {
         let c: crate::config::Config = toml::from_str("[keys]\nquit = [\"Q\"]\nfocus_left = [\"<C-h>\", \"H\"]\n").unwrap();
         let mut km = Keymap::with_overrides(&c.keys).unwrap();
         assert_eq!(km.feed(Chord::plain('Q')), Feed::Action(Action::Quit));
-        assert_eq!(km.feed(Chord::plain('q')), Feed::Unbound);
+        assert_eq!(km.feed(ctrl('c')), Feed::Unbound);
         assert_eq!(km.feed(Chord::plain('H')), Feed::Action(Action::FocusLeft));
     }
 

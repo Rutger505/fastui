@@ -71,7 +71,7 @@ while typing in the search box; Escape is never needed for that.
 - `c`: devices: move playback to another device or here, leave a Jam
 - `x`: like/unlike the playing track; `X`: the selected track
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
-- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/`<C-c>`: quit
+- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
 
 ## Remote control (Connect, Jam)
 
