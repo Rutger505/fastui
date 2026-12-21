@@ -99,7 +99,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - ratatui-image's terminal query reads stdin: only before `EventStream` starts. It runs after the first frame (text first) with a 500 ms timeout (detached tmux never answers).
 - Kitty covers are unicode placeholders whose fg colour encodes the image id: never restyle cover cells (selection bg goes on the text area only).
 - Recently played from Spotify has no artists (the core drops them): Home shows artists only when played in fastui.
-- Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot).
+- Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot). First load streams `Msg::Progress` with placeholder rows (`Artist::placeholder`, empty name) until fastify#22; never snapshot placeholders.
 - `p` always goes to the previous track; a remote's "previous" restarts after 3 s (`connect.rs`), like Spotify's clients. Don't unify them.
 - Update check compares the INSTALLED binary's `--build-commit`, never the running listener's `COMMIT` (stale after an update until it re-execs). Old binaries without `--build-commit` count as outdated.
 - `update-listen` picks `systemd-run` when INVOCATION_ID is set (any systemd unit, also e.g. buildq's): build output then lands in `journalctl --user -u fastui-update-run`, not on its stderr.
