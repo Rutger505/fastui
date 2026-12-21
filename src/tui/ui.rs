@@ -148,7 +148,7 @@ fn draw_library(f: &mut Frame, app: &mut App, area: Rect) {
     if h == 0 {
         return;
     }
-    app.lib_offset = scroll_offset(app.lib_offset.min(app.lib_sel), app.lib_sel, app.library_len(), inner.height, |_| 1);
+    app.lib_offset = scroll_offset(app.lib_offset.min(app.lib_sel), app.lib_sel, view.len(), inner.height, |_| 1);
     let open = match &app.top().kind {
         PageKind::Context(i) => Some(i.context.clone()),
         PageKind::Tab(Tab::Liked) => Some(ContextRef::Liked),

@@ -712,6 +712,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filtered_library_does_not_scroll_past_its_last_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let lists = (0..80).map(|i| playlist(&format!("p{i}"), &if i % 2 == 0 { format!("Metal {i}") } else { format!("Pop {i}") })).collect();
+        app.data.insert(DataKey::Playlists, Data::Playlists(lists));
+        app.set_focus(Pane::Library);
+        app.on_key(key('/'));
+        for c in "metal".chars() {
+            app.on_key(key(c));
+        }
+        app.on_key(enter());
+        let matches = app.library_view().len();
+        for _ in 0..matches {
+            app.on_key(key('j'));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert_eq!(app.lib_sel, matches - 1);
+        let rows = app.panes.iter().find(|(p, _)| *p == Pane::Library).unwrap().1.height as usize - 3;
+        assert_eq!(app.lib_offset, matches - rows, "last match sits on the last row above the filter line, no blank rows");
+    }
+
+    #[tokio::test]
     async fn go_context_selects_the_playing_track() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut images, _rx) = test_app(dir.path());
