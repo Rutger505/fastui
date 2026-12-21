@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear};
 use ratatui_image::Image;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, Input, LyricsState, PickerEntry, Prompt};
+use super::app::{App, Help, Input, LyricsState, PickerEntry, Prompt};
 use super::focus::Pane;
 use super::images::Images;
 use super::keys::{Action, format_keys};
@@ -56,8 +56,8 @@ pub fn draw(f: &mut Frame, app: &mut App, img: &mut Images) {
     if app.playlist_picker.is_some() {
         draw_playlist_picker(f, app, area);
     }
-    if let Some(scroll) = app.help {
-        draw_help(f, app, scroll, area);
+    if let Some(help) = &app.help {
+        draw_help(f, app, help, area);
     }
 }
 
@@ -784,20 +784,30 @@ pub fn help_lines(app: &App) -> Vec<(String, &'static str)> {
             let keys = app.keymap.keys_for(a);
             (if keys.is_empty() { "(unbound)".to_string() } else { keys.join(" ") }, a.description())
         })
+        .filter(|(keys, desc)| app.help.as_ref().is_none_or(|h| h.matches(keys, desc)))
         .collect()
 }
 
-fn draw_help(f: &mut Frame, app: &App, scroll: usize, area: Rect) {
+fn draw_help(f: &mut Frame, app: &App, help: &Help, area: Rect) {
     let w = area.width.saturating_sub(8).min(84);
     let h = area.height.saturating_sub(4);
     let rect = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
-    let b = block(" Keys (j/k scroll, Esc close) ", true);
+    let title = match (help.typing, help.filter.is_empty()) {
+        (true, _) => format!(" Keys /{}▏ ", help.filter),
+        (false, false) => format!(" Keys /{} (Esc clear) ", help.filter),
+        (false, true) => " Keys (j/k scroll, / search, Esc close) ".to_string(),
+    };
+    let b = block(title, true);
     let inner = b.inner(rect);
     f.render_widget(b, rect);
     let lines = help_lines(app);
     let buf = f.buffer_mut();
-    let scroll = scroll.min(lines.len().saturating_sub(inner.height as usize));
+    if lines.is_empty() {
+        put(buf, inner.x + 1, inner.y, "no matching keys", inner.width.saturating_sub(2), Style::default().fg(DIM));
+        return;
+    }
+    let scroll = help.scroll.min(lines.len().saturating_sub(inner.height as usize));
     for (i, (keys, desc)) in lines.iter().skip(scroll).take(inner.height as usize).enumerate() {
         let y = inner.y + i as u16;
         put(buf, inner.x + 1, y, keys, 20, Style::default().fg(ACCENT));

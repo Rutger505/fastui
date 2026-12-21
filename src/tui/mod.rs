@@ -31,6 +31,7 @@ use crate::config::Config;
 use crate::connect;
 use crate::controller::Controller;
 use crate::history::ShuffleStore;
+use crate::mpris;
 use crate::paths::Paths;
 use crate::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use crate::resume;
@@ -117,6 +118,8 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
     } else {
         debug!("connect: no player, not listed as a device");
     }
+    let mpris_tx = tx.clone();
+    app.mpris = Some(mpris::start(move |c| mpris_tx.send(Msg::Mpris(c)).is_ok()));
     app.start_background();
     draw(&mut term, &mut app, &mut images)?;
 
@@ -159,6 +162,7 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
             app.on_msg(m, &mut images);
         }
         app.sync_connect();
+        app.sync_mpris();
         app.save_queue(false);
         app.save_volume(false);
         if app.quit {
@@ -320,6 +324,34 @@ mod tests {
         app.on_key(key('?'));
         app.on_key(ctrl('c'));
         assert!(app.quit);
+    }
+
+    #[tokio::test]
+    async fn help_slash_filters_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        app.on_key(key('?'));
+        for c in "/shuffle".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("Keys /shuffle"), "{s}");
+        assert!(s.to_lowercase().contains("shuffle"), "{s}");
+        assert!(!s.contains("Seek back 5 s"), "{s}");
+
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        app.on_key(key('j'));
+        assert!(app.help.as_ref().is_some_and(|h| h.filter == "shuffle" && !h.typing));
+
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.help.as_ref().is_some_and(|h| h.filter.is_empty()));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(screen(&t).contains("Seek back 5 s"));
+
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.help.is_none());
     }
 
     #[tokio::test]

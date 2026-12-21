@@ -31,6 +31,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - `src/resume.rs`: last queue `queue.json` (`SavedQueue`, `VERSION`, `Saver`), restored paused on startup.
 - `src/connect.rs`: fastui as Connect receiver. `Receiver::execute` matches `ConnectRequest` → `Controller`; `local_player(Inputs)` builds the published `LocalPlayer`; `Intent` stands in for async player status. Request loop/publish/activate rules: core `playback::{receiver, rules}`.
 - `src/remote.rs`: controlling other devices/Jams. Pure `Remote` (`Target`, `on_state`, `command(Action) -> Outgoing`, `transfer`/`Switch`, Jam state; unit tests) + glue (`spawn_watch`, `spawn_jam_watch`, `Commander`, `jam_*`, `RemoteMsg`).
+- `src/mpris.rs`: MPRIS server (`mpris-server`). Pure part (`Command` → `controls()` → `Control`, `State` → `metadata`/`changes`/`seeked`; unit tests) + `start()` → `Link` (snapshot for getters, emits signals) and `Imp` (zbus interfaces).
 - `src/tui/mod.rs`: startup order + `select!` event loop; TestBackend tests (`test_app`, `screen`, `Commander::capture()`).
 - `src/tui/app.rs` `App`: all TUI state. `Msg` (background results), `on_key` → `act(Action)`, `Control` + `control()` (local vs remote), `ensure(DataKey)` + `cached()`/`fetch()` (file end), picker, `apply_remote`, `on_connect_request`.
 - `src/tui/keys.rs`: `actions!` table = `Action` enum + config name + help text + default keys; `Keymap` (vim sequences, `[keys]` overrides).
@@ -48,6 +49,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - Player: engine → `PlayerEvent` → `Controller::recv` (advance, preload) → `App::on_player`.
 - Data: `App::ensure(DataKey)` → snapshot (`cached`, blocking task) + network (`fetch`) → `Msg::Loaded` → `on_loaded` → `rebuild_pages` → `pages::build`. Network refresh at most every 5 min per key (`R` forces).
 - Every loop turn: `sync_connect` (publish state), `save_queue`, `save_volume`, redraw if `dirty` (visible rows only; 4 fps while playing).
+- MPRIS: D-Bus call → `Msg::Mpris` → `App::on_mpris` → `mpris::controls` → `control_from(_, "mpris")`; every loop turn `sync_mpris` → `Link::sync` (PropertiesChanged/Seeked).
 - Connect in: core receiver → `Msg::ConnectRequest` → `on_connect_request` → `Receiver::handle` → `Controller`.
 - Remote out: watchers → `Msg::Remote(RemoteMsg)` → `apply_remote` → `Remote`; bar and Queue tab read `Remote` while `is_remote()`.
 - Covers: `ui` → `Images::get` miss → `Covers::get` (disk or i.scdn.co) → decode/encode → `Msg::Cover`.
@@ -55,7 +57,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 
 ## Recipes
 
-- **Keybind/action**: row in `actions!` (keys.rs) → arm in `App::act` (exhaustive match; overlays have own `help_key`/`picker_key`) → README "TUI" key list. Help overlay and `[keys]` names follow automatically. Playback action: also a `Control` variant, handled in `control_local` AND `control_remote` (+ `remote::Action` + `Remote::command`). Test: TestBackend test in `tui/mod.rs` (`app.on_key(key('x'))`, assert on `screen(&t)`); `defaults_have_no_conflicts_or_shadowing` catches clashes.
+- **Keybind/action**: row in `actions!` (keys.rs) → arm in `App::act` (exhaustive match; overlays have own `help_key`/`picker_key`) → README "TUI" key list. Help overlay and `[keys]` names follow automatically. Playback action: also a `Control` variant, handled in `control_local` AND `control_remote` (+ `remote::Action` + `Remote::command`); MPRIS equivalent → `mpris::Command` + `controls()` arm. Test: TestBackend test in `tui/mod.rs` (`app.on_key(key('x'))`, assert on `screen(&t)`); `defaults_have_no_conflicts_or_shadowing` catches clashes.
 - **Tab / list from Spotify**: core call in `Spotify::x` + `cached_x` (new snapshot key) → `DataKey` (+ `label`) + `Data` variant → `cached()`/`fetch()` arms in app.rs → `pages::build` arm → `Tab` (+ `ALL`, `title`, `data_key`) → `TabX` action + `act` arm → README "TUI". Row look: `ui::draw_list`/`draw_track_row`. Test: `pages.rs` unit test on `build`, TestBackend screen test.
 - **Pane / overlay**: layout in `ui::draw` (push onto `app.panes`, else Ctrl+hjkl can't reach it), `Pane` variant, state on `App`, key mode in `on_key` like `picker`. Test: extend `layout_and_focus_moves`.
 - **Config key**: field + doc comment in `Config`/`ConnectConfig` + its `Default` → use in `tui::run_async` (TUI) or `main.rs` `run_cmd` (headless) → README "Config" toml block. Test in `config.rs` (`partial_file_keeps_defaults` style).
@@ -103,7 +105,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - ratatui-image's terminal query reads stdin: only before `EventStream` starts. It runs after the first frame (text first) with a 500 ms timeout (detached tmux never answers).
 - Kitty covers are unicode placeholders whose fg colour encodes the image id: never restyle cover cells (selection bg goes on the text area only).
 - Recently played from Spotify has no artists (the core drops them): Home shows artists only when played in fastui.
-- Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot).
+- Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot). First load streams `Msg::Progress` with placeholder rows (`Artist::placeholder`, empty name) until fastify#22; never snapshot placeholders.
 - `p` always goes to the previous track; a remote's "previous" restarts after 3 s (`connect.rs`), like Spotify's clients. Don't unify them.
 - Update check compares the INSTALLED binary's `--build-commit`, never the running listener's `COMMIT` (stale after an update until it re-execs). Old binaries without `--build-commit` count as outdated.
 - `update-listen` picks `systemd-run` when INVOCATION_ID is set (any systemd unit, also e.g. buildq's): build output then lands in `journalctl --user -u fastui-update-run`, not on its stderr.

@@ -20,6 +20,7 @@ use crate::connect;
 use crate::controller::Controller;
 use crate::covers::mosaic_url;
 use crate::models::{Album, Artist, ContextInfo, ContextRef, Lyrics, Playlist, Track};
+use crate::mpris;
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
 use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
@@ -36,6 +37,8 @@ const MOSAIC_FETCHES: usize = 4;
 
 pub enum Msg {
     Loaded { key: DataKey, result: Result<Data, String>, from_cache: bool, ms: u64 },
+    /// Partial network result while `key` is still loading (shown, not final).
+    Progress { key: DataKey, data: Data },
     Cover { key: ImgKey, result: Result<Protocol, String>, ms: u64 },
     /// First tracks of a playlist without a picture read: its cover (`covers::mosaic_url`).
     Mosaic { playlist_id: String, url: Option<String>, source: &'static str },
@@ -52,6 +55,7 @@ pub enum Msg {
     Remote(RemoteMsg),
     /// A Spotify Connect request/event for the local player.
     ConnectRequest(Box<fastify_core::IncomingRequest>),
+    Mpris(mpris::Command),
     /// `update-listen` installed a build of this commit; this process still runs the old one.
     UpdateInstalled(String),
 }
@@ -133,6 +137,21 @@ pub enum LyricsState {
     Failed(String),
 }
 
+/// Keys overlay: scroll offset and the `/` filter on keys + descriptions.
+#[derive(Debug, Default)]
+pub struct Help {
+    pub scroll: usize,
+    pub filter: String,
+    pub typing: bool,
+}
+
+impl Help {
+    pub fn matches(&self, keys: &str, desc: &str) -> bool {
+        let needle = self.filter.to_lowercase();
+        needle.is_empty() || keys.to_lowercase().contains(&needle) || desc.to_lowercase().contains(&needle)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
     Search,
@@ -151,6 +170,8 @@ pub struct App {
     pub ctl: Option<Controller>,
     /// Spotify Connect receiver (None: disabled or no player).
     pub connect: Option<connect::Receiver>,
+    /// MPRIS on the session bus (None: not started, tests).
+    pub mpris: Option<mpris::Link>,
     /// Writes the local queue for the next start (None: no player, or tests).
     pub saver: Option<resume::Saver>,
     /// Writes the local volume for the next start (None: no player, or tests).
@@ -178,7 +199,7 @@ pub struct App {
     pub search_due: Option<Instant>,
     pub liked: HashSet<String>,
     pub notice: Option<Notice>,
-    pub help: Option<usize>,
+    pub help: Option<Help>,
     pub status: Status,
     /// When `status` was last updated (position interpolation).
     pub status_at: Instant,
@@ -220,6 +241,7 @@ impl App {
             sp,
             ctl: None,
             connect: None,
+            mpris: None,
             saver: None,
             volume_saver: None,
             tx,
@@ -333,7 +355,7 @@ impl App {
         let (sp, tx) = (self.sp.clone(), self.tx.clone());
         tokio::spawn(async move {
             let t = Instant::now();
-            let result = fetch(&sp, &key).await.map_err(|e| format!("{e:#}"));
+            let result = fetch(&sp, &key, &tx).await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Loaded { key, result, from_cache: false, ms: now_ms(t) });
         });
         self.dirty = true;
@@ -376,6 +398,15 @@ impl App {
                 self.notify(format!("{}: {e}", key.label()), true);
             }
         }
+    }
+
+    fn on_progress(&mut self, key: DataKey, data: Data) {
+        if !self.loading.contains(&key) {
+            debug!("{}: progress after the final result, ignored", key.label());
+            return;
+        }
+        self.data.insert(key.clone(), data);
+        self.rebuild_pages(&key);
     }
 
     /// Re-build every open page that shows `key`.
@@ -534,6 +565,7 @@ impl App {
     pub fn on_msg(&mut self, msg: Msg, images: &mut super::images::Images) {
         match msg {
             Msg::Loaded { key, result, from_cache, ms } => self.on_loaded(key, result, from_cache, ms),
+            Msg::Progress { key, data } => self.on_progress(key, data),
             Msg::Cover { key, result, ms } => {
                 images.loaded(key, result, ms);
                 self.dirty = true;
@@ -586,6 +618,7 @@ impl App {
             }
             Msg::Remote(m) => self.on_remote(m),
             Msg::ConnectRequest(req) => self.on_connect_request(*req),
+            Msg::Mpris(cmd) => self.on_mpris(cmd),
             Msg::UpdateInstalled(commit) => {
                 self.notify(format!("new version installed ({}): restart fastui to use it", crate::update::short(&commit)), false);
                 self.update_installed = Some(commit);
@@ -634,6 +667,39 @@ impl App {
         }
         self.refresh_queue_page();
         self.dirty = true;
+    }
+
+    // --- MPRIS ---
+
+    fn on_mpris(&mut self, cmd: mpris::Command) {
+        let Some(link) = &self.mpris else { return };
+        let controls = mpris::controls(&cmd, &link.state(), self.position_ms());
+        if controls.is_empty() {
+            debug!("mpris {cmd:?}: nothing to do");
+            return;
+        }
+        info!("mpris {cmd:?}");
+        for c in controls {
+            self.control_from(c, mpris::SOURCE);
+        }
+    }
+
+    /// Hand what the bar shows to MPRIS (after every event): getters, PropertiesChanged, Seeked.
+    pub fn sync_mpris(&mut self) {
+        let Some(previous) = self.mpris.as_ref().map(|l| l.state().status) else { return };
+        let p = self.playback();
+        let state = mpris::State {
+            status: mpris::playback_status(&p.state, previous),
+            track: self.current_track(),
+            duration_ms: p.duration_ms,
+            volume: p.volume,
+            shuffle: p.shuffle,
+            repeat: p.repeat,
+        };
+        let snapshot = mpris::Snapshot { state, position_ms: self.position_ms(), at: Instant::now() };
+        if let Some(link) = &mut self.mpris {
+            link.sync(snapshot);
+        }
     }
 
     // --- resume (last queue across restarts) ---
@@ -1103,13 +1169,50 @@ impl App {
     }
 
     fn help_key(&mut self, ch: Chord) {
-        let a = self.keymap.lookup(ch);
-        let scroll = self.help.unwrap_or(0);
-        match a {
-            Some(Action::Down) => self.help = Some(scroll + 1),
-            Some(Action::Up) => self.help = Some(scroll.saturating_sub(1)),
-            Some(Action::HalfPageDown | Action::PageDown) => self.help = Some(scroll + 10),
-            Some(Action::HalfPageUp | Action::PageUp) => self.help = Some(scroll.saturating_sub(10)),
+        let Some(help) = self.help.as_mut() else { return };
+        let editing_ctrl = ch.ctrl && matches!(ch.code, Code::Char('w') | Code::Char('u'));
+        if help.typing && (!(ch.ctrl || ch.alt) || editing_ctrl) {
+            match ch.code {
+                Code::Esc => {
+                    help.filter.clear();
+                    help.typing = false;
+                }
+                Code::Enter | Code::Down | Code::Up | Code::Tab => help.typing = false,
+                Code::Backspace => {
+                    if help.filter.pop().is_none() {
+                        help.typing = false;
+                    }
+                }
+                Code::Char('w') if ch.ctrl => {
+                    let trimmed = help.filter.trim_end().len();
+                    let cut = help.filter[..trimmed].rfind(' ').map(|i| i + 1).unwrap_or(0);
+                    help.filter.truncate(cut);
+                }
+                Code::Char('u') if ch.ctrl => help.filter.clear(),
+                Code::Char(c) => help.filter.push(c),
+                _ => {}
+            }
+            help.scroll = 0;
+            if !help.typing {
+                debug!(filter = %help.filter, "help filter set");
+            }
+            return;
+        }
+        help.typing = false;
+        match self.keymap.lookup(ch) {
+            Some(Action::Down) => help.scroll += 1,
+            Some(Action::Up) => help.scroll = help.scroll.saturating_sub(1),
+            Some(Action::HalfPageDown | Action::PageDown) => help.scroll += 10,
+            Some(Action::HalfPageUp | Action::PageUp) => help.scroll = help.scroll.saturating_sub(10),
+            Some(Action::Search) => {
+                help.typing = true;
+                help.filter.clear();
+                help.scroll = 0;
+            }
+            Some(Action::Cancel) if !help.filter.is_empty() => {
+                help.filter.clear();
+                help.scroll = 0;
+            }
             Some(Action::Help | Action::Cancel | Action::Back) => self.help = None,
             Some(Action::Quit) => self.quit = true,
             Some(a @ (Action::FocusLeft | Action::FocusDown | Action::FocusUp | Action::FocusRight)) => {
@@ -1270,7 +1373,7 @@ impl App {
             TabArtists => self.switch_tab(Tab::Artists),
             TabMadeForYou => self.switch_tab(Tab::MadeForYou),
             TabQueue => self.switch_tab(Tab::Queue),
-            Help => self.help = Some(0),
+            Help => self.help = Some(self::Help::default()),
             Cancel => {
                 if self.top().kind == PageKind::NowPlaying {
                     self.toggle_now_playing();
@@ -1438,28 +1541,33 @@ impl App {
 
     // --- control target: local playback or a remote device/Jam ---
 
-    /// Every playback action goes through here: local playback, or the remote target.
     pub fn control(&mut self, c: Control) {
+        self.control_from(c, "key");
+    }
+
+    /// Every playback action goes through here (keys, MPRIS): local playback, or the remote
+    /// target. `source` ends up in the playback logs.
+    pub fn control_from(&mut self, c: Control, source: &'static str) {
         if let Some(to) = self.remote.switching() {
             let n = format!("switching to {to}, one moment");
-            debug!("playback key refused: {n}");
+            debug!("playback {c:?} ({source}) refused: {n}");
             self.notify(n, false);
             return;
         }
         if self.remote.is_remote() {
-            self.control_remote(c);
+            self.control_remote(c, source);
         } else {
-            self.control_local(c);
+            self.control_local(c, source);
         }
         self.refresh_queue_page();
         self.dirty = true;
     }
 
-    fn control_local(&mut self, c: Control) {
+    fn control_local(&mut self, c: Control, source: &'static str) {
         match c {
-            Control::PlayPause => return self.play_pause(),
-            Control::SeekBy(d) => return self.seek(d),
-            Control::VolumeBy(d) => return self.volume(d),
+            Control::PlayPause => return self.play_pause(source),
+            Control::SeekBy(d) => return self.seek(d, source),
+            Control::VolumeBy(d) => return self.volume(d, source),
             _ => {}
         }
         let Some(ctl) = &mut self.ctl else {
@@ -1468,15 +1576,15 @@ impl App {
         };
         match c {
             Control::PlayPause | Control::SeekBy(_) | Control::VolumeBy(_) => unreachable!("handled above"),
-            Control::Next => ctl.next("key"),
-            Control::Previous => ctl.previous("key"),
+            Control::Next => ctl.next(source),
+            Control::Previous => ctl.previous(source),
             Control::Shuffle => {
-                ctl.toggle_shuffle();
+                ctl.toggle_shuffle(source);
                 let on = ctl.queue.shuffle();
                 self.notify(format!("shuffle {}", if on { "on" } else { "off" }), false);
             }
             Control::Repeat => {
-                let r = ctl.cycle_repeat();
+                let r = ctl.cycle_repeat(source);
                 self.notify(format!("repeat {}", format!("{r:?}").to_lowercase()), false);
             }
             Control::Queue(t) => {
@@ -1484,7 +1592,7 @@ impl App {
                 self.notify(format!("queued {}", t.title), false);
             }
             Control::Play { info, tracks, start } => {
-                ctl.play_context(info.clone(), tracks, start, "key");
+                ctl.play_context(info.clone(), tracks, start, source);
                 if info.is_some() {
                     // Played contexts lead Home's list right away.
                     let recent = self.sp.cached_recent();
@@ -1492,9 +1600,9 @@ impl App {
                     self.rebuild_pages(&DataKey::Recent);
                 }
             }
-            Control::PlayItem(TrackRole::Current) => ctl.player().seek(0, "key"),
-            Control::PlayItem(TrackRole::Queued(i)) => ctl.play_queued(i, "key"),
-            Control::PlayItem(TrackRole::Upcoming(i)) => ctl.skip_to_context(i, "key"),
+            Control::PlayItem(TrackRole::Current) => ctl.player().seek(0, source),
+            Control::PlayItem(TrackRole::Queued(i)) => ctl.play_queued(i, source),
+            Control::PlayItem(TrackRole::Upcoming(i)) => ctl.skip_to_context(i, source),
             Control::RemoveItem(TrackRole::Queued(i)) => ctl.remove_queued(i),
             Control::PlayItem(role) | Control::RemoveItem(role) => {
                 debug!("{role:?} isn't a local queue row (the page changed), ignored");
@@ -1503,7 +1611,7 @@ impl App {
         }
     }
 
-    fn control_remote(&mut self, c: Control) {
+    fn control_remote(&mut self, c: Control, source: &'static str) {
         use remote::Action as A;
         let a = match c {
             Control::PlayPause => A::PlayPause,
@@ -1534,7 +1642,7 @@ impl App {
                     self.notify(format!("{} on {}", out.label, out.to), false);
                 }
                 match &self.commander {
-                    Some(c) => c.send(out),
+                    Some(c) => c.send(out, source),
                     None => {
                         warn!("remote {} not sent: no command worker (not connected)", out.label);
                         self.remote.command_done(Err("not connected".into()), &out.label);
@@ -1542,7 +1650,7 @@ impl App {
                 }
             }
             Err(e) => {
-                debug!("remote command refused: {e}");
+                debug!("remote command ({source}) refused: {e}");
                 self.notify(e, false);
             }
         }
@@ -1918,36 +2026,37 @@ impl App {
         }
     }
 
-    fn play_pause(&mut self) {
+    fn play_pause(&mut self, source: &'static str) {
         let Some(ctl) = &mut self.ctl else { return };
         match self.status.state {
-            PlayState::Playing => ctl.player().pause("key"),
-            PlayState::Paused => ctl.player().resume("key"),
-            PlayState::Loading => {}
+            PlayState::Playing => ctl.player().pause(source),
+            PlayState::Paused => ctl.player().resume(source),
+            PlayState::Loading => debug!("play/pause ({source}) ignored: track still loading"),
             PlayState::Stopped => {
-                if !ctl.replay_current("key") {
+                if !ctl.replay_current(source) {
                     self.notify("nothing to play: pick a track or press P on a playlist".into(), false);
                 }
             }
         }
     }
 
-    fn seek(&mut self, delta: i64) {
+    fn seek(&mut self, delta: i64, source: &'static str) {
         let Some(ctl) = &self.ctl else { return };
         if self.status.track_id.is_none() {
             return;
         }
         let pos = (self.position_ms() as i64 + delta).max(0) as u64;
         let pos = if self.status.duration_ms > 0 { pos.min(self.status.duration_ms.saturating_sub(500)) } else { pos };
-        ctl.player().seek(pos, "key");
+        ctl.player().seek(pos, source);
         self.status.position_ms = pos;
         self.status_at = Instant::now();
     }
 
-    fn volume(&mut self, delta: i16) {
+    fn volume(&mut self, delta: i16, source: &'static str) {
         let Some(ctl) = &self.ctl else { return };
         let v = (ctl.player().volume() as i16 + delta).clamp(0, 100) as u8;
         ctl.player().set_volume(v);
+        info!("volume {v}% ({source})");
         self.notify(format!("volume {v}%"), false);
     }
 
@@ -2248,13 +2357,18 @@ fn cached(sp: &Spotify, key: &DataKey) -> Option<Data> {
     })
 }
 
-async fn fetch(sp: &Spotify, key: &DataKey) -> anyhow::Result<Data> {
+async fn fetch(sp: &Spotify, key: &DataKey, tx: &mpsc::UnboundedSender<Msg>) -> anyhow::Result<Data> {
     Ok(match key {
         DataKey::Recent => Data::Recent(sp.recent().await?),
         DataKey::Liked => Data::Tracks(sp.liked().await?),
         DataKey::Playlists => Data::Playlists(sp.playlists().await?),
         DataKey::Albums => Data::Albums(sp.saved_albums().await?),
-        DataKey::Artists => Data::Artists(sp.followed_artists().await?),
+        DataKey::Artists => {
+            let progress = |list| {
+                let _ = tx.send(Msg::Progress { key: DataKey::Artists, data: Data::Artists(list) });
+            };
+            Data::Artists(sp.followed_artists(&progress).await?)
+        }
         DataKey::MadeForYou => Data::Playlists(sp.made_for_you().await?),
         DataKey::Playlist(id) => Data::Tracks(sp.playlist(id).await?),
         DataKey::Album(id) => Data::Album(sp.album(id).await?),

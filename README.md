@@ -6,7 +6,7 @@ session, CDN fetch/decrypt, audio cache), cache-first, so the library shows up i
 cached tracks start with no network.
 
 Status: TUI with local playback; Spotify Connect receiver (other devices can play on fastui)
-and remote control of other Connect devices and Jams.
+and remote control of other Connect devices and Jams; MPRIS (media keys, `playerctl`, bars).
 
 ## Install
 
@@ -83,7 +83,21 @@ while typing in the search box; Escape is never needed for that.
 - `S`: save/unsave the open album, follow/unfollow the open artist (whatever row is selected);
   on other pages the selected album/artist row
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
-- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
+- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys (`/` in there filters them); `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
+
+## MPRIS (media keys, playerctl, bars)
+
+While the TUI runs it is `org.mpris.MediaPlayer2.fastui` on the session bus
+(`fastui.instance<pid>` if another fastui holds the name), so media keys, `playerctl -p fastui`
+and bar/OSD widgets see and control it.
+
+- Play/pause/stop/next/previous, seek and set position, volume, shuffle, loop
+  (`None`/`Playlist`/`Track` = repeat off/all/one) go the same way as the playback keys, so
+  they also control the remote device while fastui shows `⇄ on <device>`. Logged with source
+  `mpris`.
+- Metadata: title, artist, album, length, art URL (640 px cover), `xesam:url` (open.spotify.com).
+- Stop pauses (queue and position stay). No track list, playlists or `OpenUri`.
+- No session bus: a warning in the log, the TUI runs on without it.
 
 ## Remote control (Connect, Jam)
 
@@ -256,6 +270,8 @@ unlists it. Controlling other devices: "Remote control" above.
   commands (pure, unit-tested) and the long-poll/command glue over the core's
   `connect_watch`/`connect_command`/`jam_*`.
 - **Connect** (`src/connect.rs`): Spotify Connect receiver on top of the controller (above).
+- **MPRIS** (`src/mpris.rs`): `mpris-server` (zbus) on the session bus; calls become the same
+  playback controls as keys, state is synced from the bar every event-loop turn.
 - **TUI** (`src/tui/`): ratatui + crossterm event stream on tokio; redraws on events, 4 fps
   only while playing, idle otherwise. Covers download/decode/encode off the UI thread and are
   cached encoded per size; only visible rows are drawn.

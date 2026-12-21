@@ -291,12 +291,12 @@ impl Receiver {
             }
             ConnectRequest::SetOptions { shuffle, repeat_context, repeat_track } => {
                 if let Some(s) = shuffle {
-                    ctl.set_shuffle(s);
+                    ctl.set_shuffle(s, SOURCE);
                 }
                 if let Some(r) = repeat_from_flags(ctl.queue.repeat(), repeat_context, repeat_track)
                     && r != ctl.queue.repeat()
                 {
-                    ctl.set_repeat(r);
+                    ctl.set_repeat(r, SOURCE);
                 }
                 format!("shuffle {}, repeat {:?}", ctl.queue.shuffle(), ctl.queue.repeat())
             }
