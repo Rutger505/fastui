@@ -301,6 +301,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_ctrl_hjkl_moves_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert_eq!(app.focus, Pane::Main);
+        app.on_key(key('h'));
+        assert_eq!(app.focus, Pane::Main);
+
+        app.on_key(ctrl('h'));
+        assert_eq!(app.focus, Pane::Library);
+        let before = app.top().kind.clone();
+        app.on_key(key('l'));
+        assert_eq!(app.focus, Pane::Library);
+        assert_ne!(app.top().kind, before, "l still opens the playlist");
+
+        app.on_key(ctrl('k'));
+        app.on_key(key('j'));
+        let before = app.top().kind.clone();
+        app.on_key(key('l'));
+        assert_eq!(app.focus, Pane::Nav);
+        assert_ne!(app.top().kind, before, "l still switches the tab");
+
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.focus, Pane::Main);
+    }
+
+    #[tokio::test]
     async fn q_closes_views_and_only_ctrl_c_quits() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _images, _rx) = test_app(dir.path());
@@ -338,6 +366,7 @@ mod tests {
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
         let s = screen(&t);
         assert!(s.contains("Keys /shuffle"), "{s}");
+        assert!(s.contains("Playback") && !s.contains("Panes"), "{s}");
         assert!(s.to_lowercase().contains("shuffle"), "{s}");
         assert!(!s.contains("Seek back 5 s"), "{s}");
 
@@ -348,7 +377,8 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.help.as_ref().is_some_and(|h| h.filter.is_empty()));
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
-        assert!(screen(&t).contains("Seek back 5 s"));
+        let s = screen(&t);
+        assert!(s.contains("Move down") && s.contains("Panes"), "{s}");
 
         app.on_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.help.is_none());

@@ -773,15 +773,37 @@ fn fit_end(s: &str, width: usize) -> String {
     std::iter::once('…').chain(tail.into_iter().rev()).collect()
 }
 
-pub fn help_lines(app: &App) -> Vec<(String, &'static str)> {
-    Action::ALL
-        .iter()
-        .map(|&a| {
-            let keys = app.keymap.keys_for(a);
-            (if keys.is_empty() { "(unbound)".to_string() } else { keys.join(" ") }, a.description())
-        })
-        .filter(|(keys, desc)| app.help.as_ref().is_none_or(|h| h.matches(keys, desc)))
-        .collect()
+pub enum HelpLine {
+    Heading(&'static str),
+    Key(String, &'static str),
+    Gap,
+}
+
+/// The help overlay's rows: per category a heading and its keys, categories without a key
+/// matching the filter left out.
+pub fn help_lines(app: &App) -> Vec<HelpLine> {
+    let mut lines = Vec::new();
+    for &cat in Action::CATEGORIES {
+        let keys: Vec<HelpLine> = Action::ALL
+            .iter()
+            .filter(|a| a.category() == cat)
+            .map(|&a| {
+                let keys = app.keymap.keys_for(a);
+                (if keys.is_empty() { "(unbound)".to_string() } else { keys.join(" ") }, a.description())
+            })
+            .filter(|(keys, desc)| app.help.as_ref().is_none_or(|h| h.matches(cat, keys, desc)))
+            .map(|(keys, desc)| HelpLine::Key(keys, desc))
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        if !lines.is_empty() {
+            lines.push(HelpLine::Gap);
+        }
+        lines.push(HelpLine::Heading(cat));
+        lines.extend(keys);
+    }
+    lines
 }
 
 fn draw_help(f: &mut Frame, app: &App, help: &Help, area: Rect) {
@@ -804,9 +826,17 @@ fn draw_help(f: &mut Frame, app: &App, help: &Help, area: Rect) {
         return;
     }
     let scroll = help.scroll.min(lines.len().saturating_sub(inner.height as usize));
-    for (i, (keys, desc)) in lines.iter().skip(scroll).take(inner.height as usize).enumerate() {
+    for (i, line) in lines.iter().skip(scroll).take(inner.height as usize).enumerate() {
         let y = inner.y + i as u16;
-        put(buf, inner.x + 1, y, keys, 20, Style::default().fg(ACCENT));
-        put(buf, inner.x + 23, y, desc, inner.width.saturating_sub(24), Style::default());
+        match line {
+            HelpLine::Heading(cat) => {
+                put(buf, inner.x + 1, y, cat, inner.width.saturating_sub(2), Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
+            }
+            HelpLine::Key(keys, desc) => {
+                put(buf, inner.x + 3, y, keys, 20, Style::default().fg(ACCENT));
+                put(buf, inner.x + 25, y, desc, inner.width.saturating_sub(26), Style::default());
+            }
+            HelpLine::Gap => {}
+        }
     }
 }

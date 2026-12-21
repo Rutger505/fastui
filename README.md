@@ -50,15 +50,16 @@ fastui --version # version + git commit
   background (at most every 5 min per page, `R` forces); covers pop in when loaded. Errors show
   as they are on the page and in the status line.
 
-Keys (vim notation; `<C-h>` = Ctrl+h). Ctrl+h/j/k/l always move focus between panes, also
-while typing in the search box; Escape is never needed for that.
+Keys (vim notation; `<C-h>` = Ctrl+h). Only Ctrl+h/j/k/l move focus between panes (also while
+typing in the search box; Escape is never needed for that): plain `h`/`l` never leave the pane.
 
 - Focus: `<C-h>` `<C-j>` `<C-k>` `<C-l>` (left/down/up/right pane)
 - Move: `j`/`k` (or arrows), `gg`/`G` top/bottom, `<C-d>`/`<C-u>` half page, `<C-f>`/`<C-b>`
   page
 - `Enter`: open (playlist/album/artist) or play (track, in its context from there); in the
   sidebar: open; on the bar: now playing view
-- `l`: open (on a track: its album); `h`/`Backspace`: back (at the first page: to the sidebar)
+- `l`: open (on a track: its album; in the sidebar it opens but the focus stays there);
+  `h`/`Backspace`: back (at the first page: nothing)
 - `P`: play the selected playlist/album/artist (or track) directly
 - `/` (or `f`): search the focused list: the open page (playlist, album, Liked Songs, Queue, …)
   or the Library pane. Live matches while typing, Enter keeps the filter, Esc clears it. Never
@@ -83,7 +84,7 @@ while typing in the search box; Escape is never needed for that.
 - `S`: save/unsave the open album, follow/unfollow the open artist (whatever row is selected);
   on other pages the selected album/artist row
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
-- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys (`/` in there filters them); `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
+- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys, grouped by category (`/` in there filters by key, description or category); `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
 
 ## MPRIS (media keys, playerctl, bars)
 
