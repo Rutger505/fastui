@@ -27,6 +27,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - `src/covers.rs` `Covers` disk cache, `CoverSize`, `sized_url`; `src/tui/images.rs` `Images`: decoded/encoded per size, misses load off-thread.
 - `src/player/`: `mod.rs` API (`Player`, `PlayRequest`, `PlayerEvent`, `Status`, `PlayState`), `engine.rs` thread (decode, gapless append, position, events, loader threads), `decoder.rs` symphonia over `TrackStream`, `output.rs` buffer + cpal/null sink, `prefetch.rs`.
 - `src/controller.rs` `Controller`: owns `Queue` + `Player` + `Prefetcher`; history, gapless preload, prefetch, autoplay, end-of-track advance. Methods take a `source` (`"key"`, `"connect"`, …) that ends up in the logs.
+- `src/state.rs`: app-written settings `<state>/state.json` (`AppState`, debounced `VolumeSaver`), never `config.toml`.
 - `src/resume.rs`: last queue `queue.json` (`SavedQueue`, `VERSION`, `Saver`), restored paused on startup.
 - `src/connect.rs`: fastui as Connect receiver. `Receiver::execute` matches `ConnectRequest` → `Controller`; `local_player(Inputs)` builds the published `LocalPlayer`; `Intent` stands in for async player status. Request loop/publish/activate rules: core `playback::{receiver, rules}`.
 - `src/remote.rs`: controlling other devices/Jams. Pure `Remote` (`Target`, `on_state`, `command(Action) -> Outgoing`, `transfer`/`Switch`, Jam state; unit tests) + glue (`spawn_watch`, `spawn_jam_watch`, `Commander`, `jam_*`, `RemoteMsg`).
@@ -46,7 +47,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - Key: event loop → `App::on_key` (help/input/picker modes first) → `Keymap::feed` → `App::act` → page methods, or `control(Control)` → `control_local` (`Controller` → `Player`) | `control_remote` (`Remote::command` → `Commander`).
 - Player: engine → `PlayerEvent` → `Controller::recv` (advance, preload) → `App::on_player`.
 - Data: `App::ensure(DataKey)` → snapshot (`cached`, blocking task) + network (`fetch`) → `Msg::Loaded` → `on_loaded` → `rebuild_pages` → `pages::build`. Network refresh at most every 5 min per key (`R` forces).
-- Every loop turn: `sync_connect` (publish state), `save_queue`, redraw if `dirty` (visible rows only; 4 fps while playing).
+- Every loop turn: `sync_connect` (publish state), `save_queue`, `save_volume`, redraw if `dirty` (visible rows only; 4 fps while playing).
 - MPRIS: D-Bus call → `Msg::Mpris` → `App::on_mpris` → `mpris::controls` → `control_from(_, "mpris")`; every loop turn `sync_mpris` → `Link::sync` (PropertiesChanged/Seeked).
 - Connect in: core receiver → `Msg::ConnectRequest` → `on_connect_request` → `Receiver::handle` → `Controller`.
 - Remote out: watchers → `Msg::Remote(RemoteMsg)` → `apply_remote` → `Remote`; bar and Queue tab read `Remote` while `is_remote()`.
