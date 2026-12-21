@@ -143,7 +143,7 @@ impl Spotify {
 
     /// Last remote list merged with our own played contexts.
     pub fn cached_recent(&self) -> Vec<PlayedContext> {
-        merge_played(self.snaps.get("recent_remote").unwrap_or_default(), self.played.items())
+        merge_played(liked_mirrors_as_liked(self.snaps.get("recent_remote").unwrap_or_default()), self.played.items())
     }
 
     /// Spotify's recently-played (any device) with headers, merged with our own.
@@ -179,6 +179,7 @@ impl Spotify {
             })
             .collect();
         debug!("recent: {}/{total} contexts with headers in {} ms", list.len(), t.elapsed().as_millis());
+        let list = liked_mirrors_as_liked(list);
         self.snaps.put("recent_remote", list.clone());
         Ok(merge_played(list, self.played.items()))
     }
@@ -464,6 +465,23 @@ fn followed_list(ids: &[String], found: &HashMap<String, Option<Artist>>) -> Vec
         .collect()
 }
 
+/// Spotify-generated copy of Liked Songs (`37i9dQZF1F…`, Liked Songs art; shows up in recently
+/// played when played from some devices): becomes Liked Songs itself, one row per context.
+fn liked_mirrors_as_liked(list: Vec<PlayedContext>) -> Vec<PlayedContext> {
+    let mut out: Vec<PlayedContext> = Vec::with_capacity(list.len());
+    for mut p in list {
+        if matches!(p.info.context, ContextRef::Playlist(_)) && p.info.image_url.as_deref().is_some_and(|u| u.contains("/liked-songs/")) {
+            debug!("recent: {:?} has the Liked Songs art, shown as Liked Songs", p.info.context);
+            p.info = ContextInfo::liked();
+        }
+        if out.iter().any(|o| o.info.context == p.info.context) {
+            continue;
+        }
+        out.push(p);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +498,21 @@ mod tests {
         assert_eq!(list, vec![artist("a"), Artist::placeholder("b"), artist("d")]);
         assert!(list[1].is_placeholder());
         assert_eq!(list[1].info().title, "… b");
+    }
+
+    fn played(context: ContextRef, image: Option<&str>, at: i64) -> PlayedContext {
+        PlayedContext { info: ContextInfo { context, title: "x".into(), subtitle: String::new(), image_url: image.map(Into::into) }, played_at: at }
+    }
+
+    #[test]
+    fn liked_songs_mirror_playlist_becomes_liked_songs() {
+        let list = vec![
+            played(ContextRef::Playlist("37i9dQZF1F5p3rmiWPIYgZ".into()), Some("https://misc.scdn.co/liked-songs/liked-songs-300.png"), 3),
+            played(ContextRef::Playlist("a".into()), Some("https://i.scdn.co/image/ab67706c0000da84aa"), 2),
+            played(ContextRef::Liked, None, 1),
+        ];
+        let out = liked_mirrors_as_liked(list);
+        let got: Vec<(ContextRef, i64)> = out.into_iter().map(|p| (p.info.context, p.played_at)).collect();
+        assert_eq!(got, [(ContextRef::Liked, 3), (ContextRef::Playlist("a".into()), 2)]);
     }
 }
