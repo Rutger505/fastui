@@ -1,4 +1,4 @@
-//! Playlist edits: which playlists are editable and what `d` means where (pure), and the
+//! Library edits: which playlists are editable, what `d` and `X` mean where (pure), and the
 //! `Editor` worker that runs the writes on the core one at a time (core writes don't retry).
 
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 
 use super::app::Msg;
 use super::pages::{DataKey, Item, PageKind, Tab, TrackRole};
-use crate::models::{ContextRef, Playlist, Track};
+use crate::models::{Album, Artist, ContextInfo, ContextRef, Playlist, Track};
 use crate::spotify::Spotify;
 
 pub fn is_own(p: &Playlist, user: Option<&str>) -> bool {
@@ -38,6 +38,8 @@ pub enum Edit {
     Rename { playlist_id: String, from: String, name: String },
     /// Own playlist: delete it; someone else's: unfollow it.
     Drop { playlist_id: String, name: String, own: bool },
+    SaveAlbum { album_id: String, name: String, saved: bool },
+    FollowArtist { artist_id: String, name: String, follow: bool },
 }
 
 impl Edit {
@@ -50,6 +52,8 @@ impl Edit {
             Edit::Rename { from, name, .. } => format!("renamed {from} to {name}"),
             Edit::Drop { name, own: true, .. } => format!("deleted {name}"),
             Edit::Drop { name, own: false, .. } => format!("removed {name} from the library"),
+            Edit::SaveAlbum { name, saved, .. } => format!("{} {name}", if *saved { "saved" } else { "unsaved" }),
+            Edit::FollowArtist { name, follow, .. } => format!("{} {name}", if *follow { "followed" } else { "unfollowed" }),
         }
     }
 
@@ -62,6 +66,8 @@ impl Edit {
             Edit::Rename { from, .. } => format!("renaming {from}"),
             Edit::Drop { name, own: true, .. } => format!("deleting {name}"),
             Edit::Drop { name, own: false, .. } => format!("removing {name} from the library"),
+            Edit::SaveAlbum { name, saved, .. } => format!("{} {name}", if *saved { "saving" } else { "unsaving" }),
+            Edit::FollowArtist { name, follow, .. } => format!("{} {name}", if *follow { "following" } else { "unfollowing" }),
         }
     }
 
@@ -79,6 +85,8 @@ impl Edit {
         match self {
             Edit::Add { playlist_id, .. } | Edit::RemoveTrack { playlist_id, .. } => vec![DataKey::Playlists, DataKey::Playlist(playlist_id.clone())],
             Edit::Create { .. } | Edit::Rename { .. } | Edit::Drop { .. } => vec![DataKey::Playlists],
+            Edit::SaveAlbum { .. } => vec![DataKey::Albums],
+            Edit::FollowArtist { .. } => vec![DataKey::Artists],
         }
     }
 }
@@ -140,6 +148,43 @@ pub fn removal(kind: &PageKind, item: Option<&Item>, tracks: &[Track], library: 
         },
         (PageKind::Tab(Tab::Liked), _) => Err("unlike with x/X".into()),
         _ => Err("nothing to remove here (Queue, own playlists, Playlists tab)".into()),
+    }
+}
+
+/// What `X` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Toggle {
+    Like(Track),
+    Edit(Edit),
+    /// Saved/followed isn't known until this list is loaded.
+    Unknown(DataKey),
+}
+
+/// `X` on the main pane: a track is liked/unliked, an album row saved/unsaved, an artist row
+/// followed/unfollowed; without a selected row, an album/artist page's own album/artist.
+/// `albums`/`artists`: the saved albums and followed artists, None while not loaded.
+pub fn toggle(kind: &PageKind, item: Option<&Item>, albums: Option<&[Album]>, artists: Option<&[Artist]>) -> Result<Toggle, String> {
+    let info = match (item, kind) {
+        (Some(Item::Track { track, .. }), _) => return Ok(Toggle::Like(track.clone())),
+        (Some(Item::Context { info, .. }), _) | (None, PageKind::Context(info)) => info,
+        _ => return Err("select a track, album or artist".into()),
+    };
+    toggle_context(info, albums, artists)
+}
+
+fn toggle_context(info: &ContextInfo, albums: Option<&[Album]>, artists: Option<&[Artist]>) -> Result<Toggle, String> {
+    let name = info.title.clone();
+    match &info.context {
+        ContextRef::Album(id) => Ok(match albums {
+            None => Toggle::Unknown(DataKey::Albums),
+            Some(l) => Toggle::Edit(Edit::SaveAlbum { album_id: id.clone(), name, saved: !l.iter().any(|a| a.id == *id) }),
+        }),
+        ContextRef::Artist(id) => Ok(match artists {
+            None => Toggle::Unknown(DataKey::Artists),
+            Some(l) => Toggle::Edit(Edit::FollowArtist { artist_id: id.clone(), name, follow: !l.iter().any(|a| a.id == *id) }),
+        }),
+        ContextRef::Playlist(_) => Err(format!("{name}: playlists leave the library with d")),
+        ContextRef::Liked | ContextRef::Search(_) => Err(format!("{name} can't be saved")),
     }
 }
 
@@ -216,13 +261,14 @@ async fn run(sp: &Spotify, edit: &Edit) -> anyhow::Result<()> {
         Edit::Create { name } => sp.playlist_create(name).await.map(|_| ()),
         Edit::Rename { playlist_id, name, .. } => sp.playlist_rename(playlist_id, name).await,
         Edit::Drop { playlist_id, .. } => sp.remove_playlist_from_library(playlist_id).await.map(|_| ()),
+        Edit::SaveAlbum { album_id, saved, .. } => sp.set_album_saved(album_id, *saved).await,
+        Edit::FollowArtist { artist_id, follow, .. } => sp.set_artist_followed(artist_id, *follow).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::ContextInfo;
 
     fn pl(id: &str, owner: &str, collaborative: bool) -> Playlist {
         Playlist { id: id.into(), name: id.to_uppercase(), owner: owner.into(), owner_name: String::new(), image_url: None, length: 1, collaborative }
@@ -288,5 +334,51 @@ mod tests {
         assert_eq!(Edit::Create { name: "N".into() }.confirm(), None);
         assert!(check_rename(&pl("mine", "me", false), Some("me")).is_ok());
         assert!(check_rename(&pl("shared", "sam", true), Some("me")).is_err());
+    }
+
+    fn album(id: &str) -> Album {
+        Album { id: id.into(), name: id.to_uppercase(), artists: String::new(), image_url: None, artist_refs: vec![], year: None, album_type: String::new() }
+    }
+
+    fn artist(id: &str) -> Artist {
+        Artist { id: id.into(), name: id.to_uppercase(), image_url: None }
+    }
+
+    fn info(context: ContextRef) -> ContextInfo {
+        ContextInfo { context, title: "Name".into(), subtitle: String::new(), image_url: None }
+    }
+
+    #[test]
+    fn x_toggles_by_row_and_page() {
+        let albums = [album("saved")];
+        let artists = [artist("followed")];
+        let home = PageKind::Tab(Tab::Home);
+        let ctx = |c| Item::Context { info: info(c), played_at: None };
+        let x = |kind: &PageKind, item: Option<&Item>| toggle(kind, item, Some(&albums), Some(&artists));
+
+        assert_eq!(x(&home, Some(&row(&tr("a"), 0))), Ok(Toggle::Like(tr("a"))));
+        let edit = |r| match r {
+            Ok(Toggle::Edit(e)) => e,
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(edit(x(&home, Some(&ctx(ContextRef::Album("new".into()))))), Edit::SaveAlbum { album_id: "new".into(), name: "Name".into(), saved: true });
+        assert!(matches!(edit(x(&home, Some(&ctx(ContextRef::Album("saved".into()))))), Edit::SaveAlbum { saved: false, .. }));
+        assert!(matches!(edit(x(&home, Some(&ctx(ContextRef::Artist("new".into()))))), Edit::FollowArtist { follow: true, .. }));
+        assert!(matches!(edit(x(&home, Some(&ctx(ContextRef::Artist("followed".into()))))), Edit::FollowArtist { follow: false, .. }));
+
+        let artist_page = PageKind::Context(info(ContextRef::Artist("followed".into())));
+        assert!(matches!(edit(x(&artist_page, None)), Edit::FollowArtist { follow: false, .. }), "no row: the page's artist");
+        assert_eq!(x(&artist_page, Some(&row(&tr("a"), 0))), Ok(Toggle::Like(tr("a"))), "a track row still likes");
+        assert!(x(&home, None).is_err());
+        assert!(x(&home, Some(&ctx(ContextRef::Playlist("p".into())))).unwrap_err().contains("with d"));
+    }
+
+    #[test]
+    fn x_waits_for_the_library_lists() {
+        let ctx = |c| Item::Context { info: info(c), played_at: None };
+        let home = PageKind::Tab(Tab::Home);
+        assert_eq!(toggle(&home, Some(&ctx(ContextRef::Album("a".into()))), None, Some(&[])), Ok(Toggle::Unknown(DataKey::Albums)));
+        assert_eq!(toggle(&home, Some(&ctx(ContextRef::Artist("a".into()))), Some(&[]), None), Ok(Toggle::Unknown(DataKey::Artists)));
+        assert_eq!(Edit::SaveAlbum { album_id: "a".into(), name: "A".into(), saved: false }.confirm(), None, "X undoes it: no question");
     }
 }

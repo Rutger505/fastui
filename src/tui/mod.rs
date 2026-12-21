@@ -881,6 +881,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prompts_keep_typed_text_and_y_n_on_a_narrow_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx, _jobs) = edit_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        let last_line = |t: &Terminal<TestBackend>| screen(t).lines().last().unwrap().to_string();
+        app.on_key(key('N'));
+        for c in "A rather long playlist name that goes on and on".chars() {
+            app.on_key(key(c));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let l = last_line(&t);
+        assert!(l.starts_with(" New playlist: …") && l.contains("goes on and on█") && !l.contains("help"), "{l}");
+        app.on_key(esc());
+
+        app.on_key(key('4'));
+        app.on_key(key('j'));
+        app.on_key(key('d'));
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert!(last_line(&t).contains("Remove Their Mix from your library? y/n"), "{}", last_line(&t));
+        let mut t = Terminal::new(TestBackend::new(30, 24)).unwrap();
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let l = last_line(&t);
+        assert!(l.contains("Remove Their") && l.contains("… y/n"), "{l}");
+    }
+
+    #[tokio::test]
+    async fn x_saves_albums_follows_artists_and_likes_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let artist = |id: &str, name: &str| crate::models::Artist { id: id.into(), name: name.into(), image_url: None };
+        let album = crate::models::Album { id: "a1".into(), name: "Around the Fur".into(), artists: "Deftones".into(), image_url: None, artist_refs: vec![], year: None, album_type: String::new() };
+        let ctx = |context, title: &str| PlayedContext { info: ContextInfo { context, title: title.into(), subtitle: String::new(), image_url: None }, played_at: 0 };
+        let recent = vec![ctx(crate::models::ContextRef::Album("a1".into()), "Around the Fur"), ctx(crate::models::ContextRef::Artist("ar1".into()), "Deftones"), ctx(crate::models::ContextRef::Artist("ar2".into()), "Korn")];
+        app.on_msg(Msg::Loaded { key: DataKey::Recent, result: Ok(Data::Recent(recent)), from_cache: false, ms: 0 }, &mut images);
+        app.data.insert(DataKey::Albums, Data::Albums(vec![]));
+        app.data.insert(DataKey::Artists, Data::Artists(vec![artist("ar1", "Deftones")]));
+
+        app.on_key(key('X'));
+        let e = written(&mut jobs);
+        assert_eq!(e, edit::Edit::SaveAlbum { album_id: "a1".into(), name: "Around the Fur".into(), saved: true });
+        assert!(app.prompt.is_none(), "no question");
+        app.on_msg(Msg::Edited { edit: e, result: Ok(()) }, &mut images);
+        assert_eq!(app.notice.as_ref().unwrap().text, "saved Around the Fur");
+        assert!(app.loading.contains(&DataKey::Albums), "Albums refetched");
+
+        app.on_msg(Msg::Loaded { key: DataKey::Albums, result: Ok(Data::Albums(vec![album])), from_cache: false, ms: 0 }, &mut images);
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("Around the Fur ♥") && s.contains("Deftones ♥") && !s.contains("Korn ♥"), "{s}");
+        app.on_key(key('X'));
+        assert!(matches!(written(&mut jobs), edit::Edit::SaveAlbum { saved: false, .. }));
+
+        app.on_key(key('j'));
+        app.on_key(key('X'));
+        let e = written(&mut jobs);
+        assert_eq!(e, edit::Edit::FollowArtist { artist_id: "ar1".into(), name: "Deftones".into(), follow: false });
+        app.on_msg(Msg::Edited { edit: e, result: Ok(()) }, &mut images);
+        assert_eq!(app.notice.as_ref().unwrap().text, "unfollowed Deftones");
+        app.on_key(key('j'));
+        app.on_key(key('X'));
+        assert!(matches!(written(&mut jobs), edit::Edit::FollowArtist { follow: true, ref artist_id, .. } if artist_id == "ar2"));
+
+        open_nu_metal(&mut app);
+        app.on_key(key('X'));
+        assert!(app.liked.contains("t1"), "a track row likes");
+        assert!(jobs.try_recv().is_err(), "likes don't go through the editor");
+    }
+
+    #[tokio::test]
     async fn d_in_the_queue_still_removes_from_the_queue() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, mut images, _rx, mut jobs) = edit_app(dir.path());

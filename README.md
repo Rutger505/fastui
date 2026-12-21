@@ -77,7 +77,9 @@ while typing in the search box; Escape is never needed for that.
 - `N`: new playlist (type its name, Enter creates, Esc cancels); `e`: rename the selected or
   open own playlist
 - `c`: devices: move playback to another device or here, leave a Jam
-- `x`: like/unlike the playing track; `X`: the selected track
+- `x`: like/unlike the playing track; `X`: the selected track, or save/unsave the selected album
+  and follow/unfollow the selected artist (on an album/artist page without a selected row: that
+  album/artist). Liked tracks, saved albums and followed artists get a ♥
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
 - `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys; `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
 

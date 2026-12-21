@@ -473,6 +473,24 @@ impl Spotify {
         Ok(own)
     }
 
+    pub async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()> {
+        self.core
+            .clone()
+            .set_album_saved(album_id.to_string(), saved)
+            .await
+            .with_context(|| format!("{} album {album_id}", if saved { "save" } else { "unsave" }))?;
+        info!("{} album {album_id}", if saved { "saved" } else { "unsaved" });
+        Ok(())
+    }
+
+    pub async fn set_artist_followed(&self, artist_id: &str, follow: bool) -> Result<()> {
+        let core = self.core.clone();
+        let r = if follow { core.follow_artist(artist_id.to_string()).await } else { core.unfollow_artist(artist_id.to_string()).await };
+        r.with_context(|| format!("{} artist {artist_id}", if follow { "follow" } else { "unfollow" }))?;
+        info!("{} artist {artist_id}", if follow { "followed" } else { "unfollowed" });
+        Ok(())
+    }
+
     /// Which of these playlists contain the track, fresh from the server.
     pub async fn playlists_containing(&self, playlist_ids: Vec<String>, track_id: &str) -> Result<Vec<String>> {
         let n = playlist_ids.len();

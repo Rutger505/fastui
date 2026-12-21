@@ -11,7 +11,7 @@ use ratatui_image::protocol::Protocol;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, info, warn};
 
-use super::edit::{self, Edit, Editor, Removal};
+use super::edit::{self, Edit, Editor, Removal, Toggle};
 use super::focus::{self, Dir, Pane};
 use super::images::ImgKey;
 use super::keys::{Action, Chord, Code, Feed, Keymap};
@@ -19,7 +19,7 @@ use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, T
 use crate::connect;
 use crate::controller::Controller;
 use crate::covers::mosaic_url;
-use crate::models::{ContextInfo, ContextRef, Lyrics, Playlist, Track};
+use crate::models::{Album, Artist, ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
 use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
@@ -407,6 +407,29 @@ impl App {
         match self.data.get(&DataKey::Playlists) {
             Some(Data::Playlists(p)) => p,
             _ => &[],
+        }
+    }
+
+    pub fn saved_albums(&self) -> Option<&[Album]> {
+        match self.data.get(&DataKey::Albums) {
+            Some(Data::Albums(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn followed_artists(&self) -> Option<&[Artist]> {
+        match self.data.get(&DataKey::Artists) {
+            Some(Data::Artists(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    /// A saved album or followed artist (false while those lists aren't loaded).
+    pub fn in_library(&self, c: &ContextRef) -> bool {
+        match c {
+            ContextRef::Album(id) => self.saved_albums().is_some_and(|l| l.iter().any(|a| a.id == *id)),
+            ContextRef::Artist(id) => self.followed_artists().is_some_and(|l| l.iter().any(|a| a.id == *id)),
+            _ => false,
         }
     }
 
@@ -1226,10 +1249,7 @@ impl App {
                 Some(t) => self.toggle_like(t),
                 None => self.notify("nothing playing".into(), false),
             },
-            LikeSelected => match self.selected_track() {
-                Some(t) => self.toggle_like(t),
-                None => self.notify("select a track to like".into(), false),
-            },
+            LikeSelected => self.toggle_selected(),
             NowPlaying => self.toggle_now_playing(),
             GoAlbum => self.go_album(),
             GoArtist => self.go_artist(),
@@ -2133,6 +2153,25 @@ impl App {
             if key == DataKey::Playlists || self.data.contains_key(&key) {
                 self.ensure(key, true);
             }
+        }
+    }
+
+    /// X: like the selected track, save/follow the selected album/artist (or the page's).
+    fn toggle_selected(&mut self) {
+        if self.focus != Pane::Main {
+            self.notify("select a track, album or artist".into(), false);
+            return;
+        }
+        let page = self.top();
+        match edit::toggle(&page.kind, page.selected(), self.saved_albums(), self.followed_artists()) {
+            Ok(Toggle::Like(t)) => self.toggle_like(t),
+            Ok(Toggle::Edit(e)) => self.request(e),
+            Ok(Toggle::Unknown(key)) => {
+                debug!("X: {} not loaded yet, nothing toggled", key.label());
+                self.notify(format!("{} not loaded yet: try again in a moment", key.label()), false);
+                self.ensure(key, false);
+            }
+            Err(e) => self.notify(e, false),
         }
     }
 
