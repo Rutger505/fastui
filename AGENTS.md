@@ -71,7 +71,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - **Log upload trigger**: call `logupload::trigger(reason, cause)` at the failure (`trigger_once(reason, kind)` for watchers failing in a loop); limits/debounce are the core's, never re-implement them here.
 - **Logging**: `tracing` macros at the levels in Rules; default filter in `logging.rs`; playback logs carry the `source` passed to `Controller`.
 - **CLI subcommand**: `Cmd` variant + `run_cmd` arm (no core needed: `is_update` + `run_update_cmd`) → README "Use".
-- **Persisted file**: path fn in `paths.rs`, `crate::store::{read_json, write_json}`; format change → version field like `resume::VERSION`.
+- **Persisted file**: path fn in `paths.rs`, `crate::store::read_json(&Path) -> Option<T>` / `write_json(&Path, &T) -> io::Result<()>` (atomic; example `resume.rs`); format change → version field like `resume::VERSION`.
 - **Look/colours**: `ui.rs` consts and draw fns only; check in tmux (Testing).
 
 ## Rules
@@ -87,7 +87,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 
 ## Testing
 
-- TUI in tmux: `tmux new-session -d -s fastui-test -x 160 -y 45 'FASTUI_NULL_SINK=1 FASTUI_DATA_DIR=… ./target/debug/fastui'`, `send-keys`, `capture-pane -p`. Covers are halfblocks there. Leave ~0.3 s between `Escape` and the next key (legacy input reads Esc+key as Alt+key).
+- TUI in tmux: `cargo build` first (clippy/test don't make the binary), then `. ~/.local/share/fastui-test/env.sh; tmux new-session -d -s fastui-<name> -c "$PWD" -x 160 -y 45 "env FASTUI_NULL_SINK=1 FASTUI_DATA_DIR=$FASTUI_DATA_DIR FASTUI_CACHE_DIR=$FASTUI_CACHE_DIR FASTUI_STATE_DIR=$FASTUI_STATE_DIR FASTUI_CONFIG_DIR=$FASTUI_CONFIG_DIR FASTUI_CONNECT_ONLY=bogus ./target/debug/fastui"`, `send-keys`, `capture-pane -p`, `kill-session`. Without `-c` tmux starts in the server's directory ("No such file"). Covers are halfblocks there. Leave ~0.3 s between `Escape` and the next key (legacy input reads Esc+key as Alt+key).
 - `FASTUI_DATA_DIR`/`FASTUI_CACHE_DIR`/`FASTUI_STATE_DIR`/`FASTUI_CONFIG_DIR` = separate account/test dirs. Like/unlike (`x`/`X`) writes Rutger's real library: ask first.
 - Remote control: never send commands to Rutger's devices or join/leave a real Jam. Watching the cluster read-only is fine: run the TUI with `FASTUI_CONNECT_ONLY=<probe device id>` (or a bogus id: refuses everything) and don't press playback keys while it shows `⇄ on <his device>`. Commands only against a fastify-probe `target` in its own data dir (credentials copied, own `keys/device_id`), and only while nothing of his is active: a probe with a track activates and his Fastify phone claims it back (`DEACTIVATED by …`). Receiver for remote e2e: a second fastui (current core) beats the old probe `target` (ignores `skip_to`). Probe `target` takes a bare track id: a full uri leaves a malformed state in the cluster that 400s every player registration (fastify#24; fix: play anything in the official app). Transfer e2e: two fastuis, each `FASTUI_CONNECT_ONLY=<the other's id>`; `kill -STOP` one = a device that doesn't answer. tmux sessions inherit the first session's env: pass `FASTUI_*` inline (`env … ./target/debug/fastui`), never two instances with one data dir/device id.
 - Connect receiver: separate test account dir (own `keys/device_id`), remote side = `fastify-probe <dir> connect` / `cmd <fastui id> …` (fastify README "Spotify Connect"); commands only to fastui's own device id, and before making fastui active check `connect` that no other device is playing.
