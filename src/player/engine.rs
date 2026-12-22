@@ -16,7 +16,7 @@ use super::{Command, PlayRequest, PlayState, PlayerEvent, Status, TICK_MS};
 use crate::config::NormalisationLevel;
 use crate::rules::PlaybackErrorKind;
 
-/// Poll interval while the buffer is full or nothing decodes.
+/// Poll interval while playing with a full buffer or nothing to decode.
 const IDLE: Duration = Duration::from_millis(20);
 /// Packets decoded per loop turn before checking commands again (~ 0.1 s of audio).
 const PACKETS_PER_TURN: usize = 8;
@@ -119,13 +119,20 @@ impl Engine {
 
     fn run(mut self) {
         debug!("player engine started, output {} Hz", self.buffer.rate);
+        // Nothing happened last turn. The output can still consume a last piece right after a pause,
+        // so only block once a turn without commands has looked at the position.
+        let mut settled = false;
         loop {
-            let busy = self.segs.back().is_some_and(|a| !a.done) && self.buffer.has_space();
-            let cmd = if busy {
+            let cmd = if self.can_decode() {
                 match self.cmd_rx.try_recv() {
                     Ok(c) => Some(c),
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            } else if settled && (self.paused || self.segs.is_empty()) {
+                match self.cmd_rx.recv() {
+                    Ok(c) => Some(c),
+                    Err(_) => break,
                 }
             } else {
                 match self.cmd_rx.recv_timeout(IDLE) {
@@ -134,6 +141,7 @@ impl Engine {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             };
+            settled = cmd.is_none();
             if let Some(c) = cmd {
                 if matches!(c, Command::Shutdown) {
                     debug!("player engine shutting down");
@@ -145,6 +153,14 @@ impl Engine {
             self.track_progress();
         }
         self.buffer.set_paused(true);
+    }
+
+    fn can_decode(&self) -> bool {
+        let more = match self.segs.back() {
+            Some(a) => !a.done || (self.segs.len() == 1 && self.next.is_some()),
+            None => false,
+        };
+        more && self.buffer.has_space()
     }
 
     fn handle(&mut self, cmd: Command) {

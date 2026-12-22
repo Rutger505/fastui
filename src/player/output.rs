@@ -2,6 +2,9 @@
 //! cpal (default device: PipeWire/Pulse through ALSA) and a null sink that consumes in real time
 //! without a device (VMs, tests).
 //!
+//! Paused or stopped for [`RELEASE_AFTER`], the output lets go of the device: a stream playing
+//! silence costs ~200 wakeups/s and keeps the sound card powered.
+//!
 //! Every chunk carries a segment id (new per track start or seek) and the track frame of its
 //! first sample. The consumer publishes the segment + frame it is playing, so the position is
 //! what is audible (minus the device's own small buffer), and the engine sees exactly when a
@@ -9,7 +12,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -51,6 +55,8 @@ pub struct Buffer {
     play_frame: AtomicU64,
     /// Consumer found no samples while not paused (underrun) since the last check.
     starved: AtomicBool,
+    /// Output thread, woken when `paused` changes.
+    output: OnceLock<Thread>,
 }
 
 impl Buffer {
@@ -64,6 +70,7 @@ impl Buffer {
             play_seg: AtomicU64::new(0),
             play_frame: AtomicU64::new(0),
             starved: AtomicBool::new(false),
+            output: OnceLock::new(),
         })
     }
 
@@ -100,7 +107,22 @@ impl Buffer {
     }
 
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
+        if self.paused.swap(paused, Ordering::AcqRel) != paused
+            && let Some(t) = self.output.get()
+        {
+            t.unpark();
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// The calling thread is the output: unpark it on pause and resume.
+    fn attach_output(&self) {
+        if self.output.set(std::thread::current()).is_err() {
+            warn!("audio buffer already has an output thread");
+        }
     }
 
     pub fn set_volume(&self, factor: f32) {
@@ -117,7 +139,7 @@ impl Buffer {
 
     /// Consumer side: fill `out` (interleaved stereo f32), silence when paused or empty.
     pub fn fill(&self, out: &mut [f32]) {
-        if self.paused.load(Ordering::Acquire) {
+        if self.is_paused() {
             out.fill(0.0);
             return;
         }
@@ -194,7 +216,13 @@ fn start_null() -> Result<(Arc<Buffer>, Output)> {
             const TICK: Duration = Duration::from_millis(20);
             let mut scratch = vec![0f32; (b.rate as usize * CHANNELS) / 50];
             let mut next = Instant::now();
+            b.attach_output();
             while !s.load(Ordering::Acquire) {
+                if b.is_paused() {
+                    std::thread::park();
+                    next = Instant::now();
+                    continue;
+                }
                 b.fill(&mut scratch);
                 next += TICK;
                 if let Some(wait) = next.checked_duration_since(Instant::now()) {
@@ -247,6 +275,15 @@ struct Health {
     errors: AtomicU64,
 }
 
+impl Health {
+    /// Once a stream is dropped: errors it reported while closing must not count against the next
+    /// one. Returns the number of errors.
+    fn reset(&self) -> u64 {
+        self.invalid.store(false, Ordering::Release);
+        self.errors.swap(0, Ordering::AcqRel)
+    }
+}
+
 /// Build and start a stream. Must run on the audio thread: the error callback unparks it.
 fn build_stream(device: &cpal::Device, config: &cpal::SupportedStreamConfig, buf: Arc<Buffer>, health: Arc<Health>) -> Result<cpal::Stream> {
     let cfg: cpal::StreamConfig = config.config();
@@ -259,7 +296,7 @@ fn build_stream(device: &cpal::Device, config: &cpal::SupportedStreamConfig, buf
         // Any other error (POLLERR, device gone, invalidated) leaves cpal's stream unusable or
         // spinning: rebuild it.
         if health.errors.fetch_add(1, Ordering::AcqRel) == 0 {
-            warn!("audio output error, rebuilding the stream: {e}");
+            warn!("audio output error, dropping the stream: {e}");
         }
         health.invalid.store(true, Ordering::Release);
         audio_thread.unpark();
@@ -293,6 +330,34 @@ const REBUILD_HEALTHY: Duration = Duration::from_secs(10);
 const REBUILD_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const REBUILD_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// How long the device stays open after a pause or stop: a quick resume and the gap between two
+/// tracks don't reopen it.
+const RELEASE_AFTER: Duration = Duration::from_secs(5);
+
+/// What the audio thread does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Nothing until woken (pause, resume, stream error, stop).
+    Sleep,
+    /// Paused with the device still open: release it after this long.
+    ReleaseIn(Duration),
+    Release,
+    /// Playing without a stream.
+    Open,
+}
+
+/// `paused_for`: None while playing.
+fn next_step(open: bool, paused_for: Option<Duration>) -> Step {
+    match (open, paused_for) {
+        (true, None) | (false, Some(_)) => Step::Sleep,
+        (false, None) => Step::Open,
+        (true, Some(t)) => match RELEASE_AFTER.checked_sub(t) {
+            Some(left) if !left.is_zero() => Step::ReleaseIn(left),
+            _ => Step::Release,
+        },
+    }
+}
+
 fn start_cpal() -> Result<(Arc<Buffer>, Output)> {
     let host = cpal::default_host();
     let device = host.default_output_device().context("no default audio output device")?;
@@ -307,6 +372,7 @@ fn start_cpal() -> Result<(Arc<Buffer>, Output)> {
     let thread = std::thread::Builder::new()
         .name("fastui-audio".into())
         .spawn(move || {
+            b.attach_output();
             let mut stream = match build_stream(&device, &config, b.clone(), health.clone()) {
                 Ok(st) => {
                     let _ = ready_tx.send(Ok(()));
@@ -318,49 +384,53 @@ fn start_cpal() -> Result<(Arc<Buffer>, Output)> {
                 }
             };
             let mut backoff = Duration::ZERO;
-            let mut last_rebuild: Option<Instant> = None;
+            let mut last_failure: Option<Instant> = None;
+            let mut paused_since: Option<Instant> = None;
             while !s.load(Ordering::Acquire) {
-                std::thread::park_timeout(Duration::from_millis(500));
-                if !health.invalid.swap(false, Ordering::AcqRel) {
-                    continue;
+                paused_since = b.is_paused().then(|| paused_since.unwrap_or_else(Instant::now));
+                if health.invalid.swap(false, Ordering::AcqRel) {
+                    // Device gone or changed (PipeWire restart, suspend, unplugged): reopen on the
+                    // default device. Back off while new streams keep failing right away.
+                    drop(stream.take());
+                    let errors = health.reset();
+                    if errors > 1 {
+                        debug!("audio output: {} more errors suppressed", errors - 1);
+                    }
+                    backoff = match last_failure {
+                        Some(t) if t.elapsed() < backoff + REBUILD_HEALTHY => (backoff * 2).clamp(REBUILD_BACKOFF_MIN, REBUILD_BACKOFF_MAX),
+                        _ => Duration::ZERO,
+                    };
+                    last_failure = Some(Instant::now());
                 }
-                // Device gone or changed (PipeWire restart, suspend, unplugged): rebuild on the
-                // default device. Back off while rebuilt streams keep failing right away.
-                drop(stream.take());
-                backoff = match last_rebuild {
-                    Some(t) if t.elapsed() < REBUILD_HEALTHY => (backoff * 2).clamp(REBUILD_BACKOFF_MIN, REBUILD_BACKOFF_MAX),
-                    _ => Duration::ZERO,
-                };
-                if !backoff.is_zero() {
-                    debug!("audio output failing repeatedly, waiting {backoff:?} before rebuilding");
-                    let until = Instant::now() + backoff;
-                    while !s.load(Ordering::Acquire) {
-                        match until.checked_duration_since(Instant::now()) {
-                            Some(wait) => std::thread::park_timeout(wait),
-                            None => break,
+                match next_step(stream.is_some(), paused_since.map(|t| t.elapsed())) {
+                    Step::Sleep => std::thread::park(),
+                    Step::ReleaseIn(left) => std::thread::park_timeout(left),
+                    Step::Release => {
+                        drop(stream.take());
+                        health.reset();
+                        debug!("audio output released (paused for {RELEASE_AFTER:?})");
+                    }
+                    Step::Open => {
+                        if let Some(wait) = last_failure.and_then(|t| backoff.checked_sub(t.elapsed())).filter(|w| !w.is_zero()) {
+                            debug!("audio output failing repeatedly, waiting {wait:?} before reopening");
+                            std::thread::park_timeout(wait);
+                            continue;
                         }
-                    }
-                    if s.load(Ordering::Acquire) {
-                        break;
-                    }
-                }
-                last_rebuild = Some(Instant::now());
-                let errors = health.errors.swap(0, Ordering::AcqRel);
-                if errors > 1 {
-                    debug!("audio output: {} more errors suppressed before the rebuild", errors - 1);
-                }
-                let rebuilt = cpal::default_host()
-                    .default_output_device()
-                    .context("no default audio output device")
-                    .and_then(|d| build_stream(&d, &config, b.clone(), health.clone()));
-                match rebuilt {
-                    Ok(st) => {
-                        info!("audio output rebuilt after a device error");
-                        stream = Some(st);
-                    }
-                    Err(e) => {
-                        warn!("rebuilding audio output failed, retrying: {e:#}");
-                        health.invalid.store(true, Ordering::Release);
+                        let t = Instant::now();
+                        let opened = cpal::default_host()
+                            .default_output_device()
+                            .context("no default audio output device")
+                            .and_then(|d| build_stream(&d, &config, b.clone(), health.clone()));
+                        match opened {
+                            Ok(st) => {
+                                info!("audio output reopened in {} ms", t.elapsed().as_millis());
+                                stream = Some(st);
+                            }
+                            Err(e) => {
+                                warn!("reopening the audio output failed, retrying: {e:#}");
+                                health.invalid.store(true, Ordering::Release);
+                            }
+                        }
                     }
                 }
             }
@@ -403,6 +473,29 @@ mod tests {
         b.fill(&mut out);
         assert_eq!(out, vec![0.0; 4]);
         assert!(!b.is_empty());
+    }
+
+    #[test]
+    fn device_is_released_after_a_pause_and_reopened_on_resume() {
+        assert_eq!(next_step(true, None), Step::Sleep);
+        assert_eq!(next_step(true, Some(Duration::from_secs(1))), Step::ReleaseIn(RELEASE_AFTER - Duration::from_secs(1)));
+        assert_eq!(next_step(true, Some(RELEASE_AFTER)), Step::Release);
+        assert_eq!(next_step(false, Some(RELEASE_AFTER)), Step::Sleep);
+        assert_eq!(next_step(false, None), Step::Open);
+    }
+
+    #[test]
+    fn null_sink_consumes_again_after_a_pause() {
+        let (b, _out) = start_null().unwrap();
+        b.push(1, 0, vec![0.0; 44_100 * CHANNELS]);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(b.position(), (0, 0));
+        b.set_paused(false);
+        let until = Instant::now() + Duration::from_secs(5);
+        while b.position().1 == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(b.position().1 > 0);
     }
 
     #[test]
