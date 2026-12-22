@@ -15,7 +15,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 ```
 
 - No `cargo fmt`: there's no rustfmt config and the code isn't rustfmt-formatted (it would rewrite nearly every file). Format by hand like the surrounding code (long lines are fine).
-- On the zeroclaw VM, heavy cargo runs go through `buildq run -- <cmd>`.
+- On the rocky VM, heavy cargo runs go through `buildq run -- <cmd>`.
 
 ## Map
 
