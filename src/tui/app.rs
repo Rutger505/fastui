@@ -151,9 +151,10 @@ pub struct Help {
 }
 
 impl Help {
-    pub fn matches(&self, keys: &str, desc: &str) -> bool {
+    /// The filter hits the key, its description or its category (`playback` lists them all).
+    pub fn matches(&self, category: &str, keys: &str, desc: &str) -> bool {
         let needle = self.filter.to_lowercase();
-        needle.is_empty() || keys.to_lowercase().contains(&needle) || desc.to_lowercase().contains(&needle)
+        needle.is_empty() || [category, keys, desc].iter().any(|s| s.to_lowercase().contains(&needle))
     }
 }
 
@@ -231,8 +232,6 @@ pub struct App {
     memory: SelectionMemory,
     pub quit: bool,
     pub dirty: bool,
-    /// Last sidebar pane focused (Back at the root goes there).
-    last_side: Pane,
 }
 
 fn now_ms(t: Instant) -> u64 {
@@ -291,7 +290,6 @@ impl App {
             memory: SelectionMemory::new(),
             quit: false,
             dirty: true,
-            last_side: Pane::Nav,
         }
     }
 
@@ -1348,10 +1346,17 @@ impl App {
             Top => self.move_sel(isize::MIN),
             Bottom => self.move_sel(isize::MAX),
             Activate => self.activate(false),
-            Open => self.activate(true),
+            Open => {
+                let from = self.focus;
+                self.activate(true);
+                if from != self.focus {
+                    debug!("open from {from:?}: focus stays (only Ctrl+hjkl moves it)");
+                    self.focus = from;
+                }
+            }
             Back => {
                 if self.focus == Pane::Main && !self.back() {
-                    self.focus = self.last_side;
+                    debug!("back ignored: first page (only Ctrl+hjkl moves focus)");
                 }
             }
             PlaySelected => self.play_selected(),
@@ -1425,9 +1430,6 @@ impl App {
     }
 
     pub fn set_focus(&mut self, p: Pane) {
-        if matches!(p, Pane::Nav | Pane::Library) {
-            self.last_side = p;
-        }
         if p == Pane::Nav {
             self.nav_sel = self.root_tab().index();
         }
@@ -1463,7 +1465,6 @@ impl App {
         match self.focus {
             Pane::Nav => self.switch_tab(Tab::ALL[self.nav_sel]),
             Pane::Library => {
-                self.last_side = Pane::Library;
                 let Some(i) = self.library_selected() else { return };
                 let info = self.library_info(i);
                 self.open_context(info, true, None);

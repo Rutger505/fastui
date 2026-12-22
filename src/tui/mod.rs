@@ -308,6 +308,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_ctrl_hjkl_moves_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert_eq!(app.focus, Pane::Main);
+        app.on_key(key('h'));
+        assert_eq!(app.focus, Pane::Main);
+
+        app.on_key(ctrl('h'));
+        assert_eq!(app.focus, Pane::Library);
+        let before = app.top().kind.clone();
+        app.on_key(key('l'));
+        assert_eq!(app.focus, Pane::Library);
+        assert_ne!(app.top().kind, before, "l still opens the playlist");
+
+        app.on_key(ctrl('k'));
+        app.on_key(key('j'));
+        let before = app.top().kind.clone();
+        app.on_key(key('l'));
+        assert_eq!(app.focus, Pane::Nav);
+        assert_ne!(app.top().kind, before, "l still switches the tab");
+
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(app.focus, Pane::Main);
+    }
+
+    #[tokio::test]
     async fn q_closes_views_and_only_ctrl_c_quits() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _images, _rx) = test_app(dir.path());
@@ -362,6 +390,7 @@ mod tests {
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
         let s = screen(&t);
         assert!(s.contains("Keys /shuffle"), "{s}");
+        assert!(s.contains("Playback") && !s.contains("Panes"), "{s}");
         assert!(s.to_lowercase().contains("shuffle"), "{s}");
         assert!(!s.contains("Seek back 5 s"), "{s}");
 
@@ -372,7 +401,8 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.help.as_ref().is_some_and(|h| h.filter.is_empty()));
         t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
-        assert!(screen(&t).contains("Seek back 5 s"));
+        let s = screen(&t);
+        assert!(s.contains("Move down") && s.contains("Panes"), "{s}");
 
         app.on_key(KeyEvent::from(KeyCode::Esc));
         assert!(app.help.is_none());
@@ -733,6 +763,29 @@ mod tests {
         assert_eq!(app.lib_filter, None, "Esc clears it");
         assert_eq!(app.library_view().len(), 4);
         assert_eq!(app.lib_sel, 3, "selection stays on Metalcore");
+    }
+
+    #[tokio::test]
+    async fn filtered_library_does_not_scroll_past_its_last_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, mut images, _rx) = test_app(dir.path());
+        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let lists = (0..80).map(|i| playlist(&format!("p{i}"), &if i % 2 == 0 { format!("Metal {i}") } else { format!("Pop {i}") })).collect();
+        app.data.insert(DataKey::Playlists, Data::Playlists(lists));
+        app.set_focus(Pane::Library);
+        app.on_key(key('/'));
+        for c in "metal".chars() {
+            app.on_key(key(c));
+        }
+        app.on_key(enter());
+        let matches = app.library_view().len();
+        for _ in 0..matches {
+            app.on_key(key('j'));
+        }
+        t.draw(|f| ui::draw(f, &mut app, &mut images)).unwrap();
+        assert_eq!(app.lib_sel, matches - 1);
+        let rows = app.panes.iter().find(|(p, _)| *p == Pane::Library).unwrap().1.height as usize - 3;
+        assert_eq!(app.lib_offset, matches - rows, "last match sits on the last row above the filter line, no blank rows");
     }
 
     #[tokio::test]

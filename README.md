@@ -34,8 +34,6 @@ fastui --version # version + git commit
   URI plays that context (autoplay continues after it). `open.spotify.com` links work too.
   `--null-sink` decodes without an audio device, `--seconds N` skips to the next track after N
   seconds, `--seek-ms` starts each track there.
-- `fastui upload-logs`: upload the log since the last upload now (see Log upload); prints the
-  object key, or the error with exit code 1.
 
 ## TUI
 
@@ -52,15 +50,16 @@ fastui --version # version + git commit
   background (at most every 5 min per page, `R` forces); covers pop in when loaded. Errors show
   as they are on the page and in the status line.
 
-Keys (vim notation; `<C-h>` = Ctrl+h). Ctrl+h/j/k/l always move focus between panes, also
-while typing in the search box; Escape is never needed for that.
+Keys (vim notation; `<C-h>` = Ctrl+h). Only Ctrl+h/j/k/l move focus between panes (also while
+typing in the search box; Escape is never needed for that): plain `h`/`l` never leave the pane.
 
 - Focus: `<C-h>` `<C-j>` `<C-k>` `<C-l>` (left/down/up/right pane)
 - Move: `j`/`k` (or arrows), `gg`/`G` top/bottom, `<C-d>`/`<C-u>` half page, `<C-f>`/`<C-b>`
   page
 - `Enter`: open (playlist/album/artist) or play (track, in its context from there); in the
   sidebar: open; on the bar: now playing view
-- `l`: open (on a track: its album); `h`/`Backspace`: back (at the first page: to the sidebar)
+- `l`: open (on a track: its album; in the sidebar it opens but the focus stays there);
+  `h`/`Backspace`: back (at the first page: nothing)
 - `P`: play the selected playlist/album/artist (or track) directly
 - `/` (or `f`): search the focused list: the open page (playlist, album, Liked Songs, Queue, …)
   or the Library pane. Live matches while typing, Enter keeps the filter, Esc clears it. Never
@@ -86,7 +85,7 @@ while typing in the search box; Escape is never needed for that.
   on other pages the selected album/artist row
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
 - `gl`: upload the log now (Log upload); the status line shows the object key or the error
-- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys (`/` in there filters them); `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
+- `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys, grouped by category (`/` in there filters by key, description or category); `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
 
 ## MPRIS (media keys, playerctl, bars)
 
@@ -183,9 +182,7 @@ Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `m
   queue changes, pause, every 15 s while playing and on quit, removed when the queue ended
 - Cache (audio `audio/`, covers `covers/`, library snapshots `library/`): `~/.cache/fastui`
 - State: `state.json` (last volume, written a second after it last changed and on quit; wins
-  over the config's `volume` on start), `update.failed` (auto-update), `log_upload.json` (Log
-  upload: marker, recent attempts, pending reasons, crash flag)
-- Log upload key: `~/.config/fastui-logs/env` (`$XDG_CONFIG_HOME`; `FASTUI_LOGS_ENV` overrides)
+  over the config's `volume` on start), `update.failed` (auto-update)
 - Log: `~/.local/state/fastui/fastui.log` (`fastui.log.1` = previous, rotated at 8 MB);
   `stderr.log` next to it catches anything printed to stderr while the TUI runs
 
@@ -290,49 +287,6 @@ commands. `update`, `update-listen`, `update-status`, `setup` always log to stde
   logins, likes, autoplay, errors.
 - DEBUG: decisions, skips, timings (open/stream times, library fetches, prefetch).
 - WARN/ERROR: failures with context. Never tokens, credentials or auth URLs.
-
-## Log upload
-
-Logs of a bug reach S3 without copying files, like Fastify's (its README "Log upload"). Body,
-object key, limits and SigV4 signing come from the core (`fastify_core::logupload`); fastui keeps
-the state, schedules and does the PUT (`src/logupload.rs`), in a background task.
-
-- **Where**: private bucket `fastui-logs` on `https://cdn.rutgerpronk.com` (SeaweedFS S3),
-  path `fastui/<hostname>/<YYYY-MM-DD>/<HHMMSS>-<reasons>.log` (UTC; several reasons joined by
-  `_`, e.g. `crash_playback`).
-- **Content**: header (fastui version + commit, host + OS + kernel, effective log filter,
-  reasons, UTC time, whether the log starts at the last upload), then only the `fastui.log.1` +
-  `fastui.log` lines after the marker (file + byte offset where the last successful upload
-  ended; follows the file when it's rotated at startup). No marker → from the oldest line.
-  Newest ~1 MB at most; a line still being written waits for the next upload.
-- **Triggers**: `crash` (panic: flag in `log_upload.json`, uploaded on the next TUI start),
-  `playback` (player error other than an unavailable track), `connect` (session connect, Connect
-  receiver/request polling or cluster watch failing: first failure per run; failed remote
-  command or transfer), `jam` (Jam watch or read failing: first failure per run; leaving failed),
-  `manual` (`gl` in the TUI, `fastui upload-logs`). Automatic uploads only run while the TUI runs.
-- **Limits** (automatic only; manual has none): triggers within 5 s become one upload, then min
-  5 min between attempts (crash excepted), max 12 attempts per rolling 24 h; still limited when
-  the timer fires → it waits again. Nothing new since the marker → skipped. Pending reasons
-  survive a restart and are retried at the next TUI start.
-- **Failure**: marker and pending reasons stay; retried after 1 min, doubling up to 30 min, 6
-  times (the limits still apply), then at the next trigger. A manual upload takes pending reasons
-  along.
-- **Key**: write-only (can only put objects in that bucket), read at runtime from
-  `~/.config/fastui-logs/env`, never in git:
-
-  ```sh
-  FASTUI_LOGS_ACCESS_KEY=…
-  FASTUI_LOGS_SECRET_KEY=…
-  # FASTUI_LOGS_BUCKET=fastui-logs
-  ```
-
-  `export ` prefixes, quotes and comments are fine; `FASTUI_LOGS_ENV=<file>` reads another file.
-  No file → upload off (one INFO line at start; `gl` says so).
-- **Logging**: start + success INFO (lines, bytes, key, ms), debounce/skip DEBUG, failure WARN
-  with HTTP status + S3 `<Code>: <Message>` (never the full error body). Never the key or the
-  `Authorization` header.
-- **Fetch** (MinIO client with an alias for the CDN's S3, `rcdn` on Rocky's VM):
-  `mcli ls --recursive rcdn/fastui-logs/fastui/`, `mcli cat rcdn/fastui-logs/fastui/<host>/<date>/<file>.log`.
 
 ## Caveats
 
