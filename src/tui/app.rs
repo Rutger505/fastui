@@ -9,6 +9,7 @@ use crossterm::event::{KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
 use tokio::sync::{Semaphore, mpsc};
+use fastify_core::logupload::LogUploadReason;
 use tracing::{debug, info, warn};
 
 use super::edit::{self, Edit, Editor, Removal, Toggle};
@@ -19,10 +20,12 @@ use super::pages::{self, Data, DataKey, Item, Page, PageKind, SelectionMemory, T
 use crate::connect;
 use crate::controller::Controller;
 use crate::covers::mosaic_url;
+use crate::logupload;
 use crate::models::{Album, Artist, ContextInfo, ContextRef, Lyrics, Playlist, Track};
 use crate::mpris;
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
+use crate::rules::PlaybackErrorKind;
 use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
 use crate::resume::{self, SavedQueue};
 use crate::state;
@@ -58,6 +61,8 @@ pub enum Msg {
     Mpris(mpris::Command),
     /// `update-listen` installed a build of this commit; this process still runs the old one.
     UpdateInstalled(String),
+    /// Manual log upload finished: the object key.
+    LogsUploaded(Result<String, String>),
 }
 
 /// A playback action, routed to local playback or the remote target (`App::control`).
@@ -621,6 +626,10 @@ impl App {
                 self.notify(format!("new version installed ({}): restart fastui to use it", crate::update::short(&commit)), false);
                 self.update_installed = Some(commit);
             }
+            Msg::LogsUploaded(r) => match r {
+                Ok(key) => self.notify(format!("logs uploaded: {key}"), false),
+                Err(e) => self.notify(format!("log upload failed: {e}"), true),
+            },
             Msg::Connected(r) => {
                 match r {
                     Ok(u) => {
@@ -629,6 +638,7 @@ impl App {
                     }
                     Err(e) => {
                         warn!("connect failed: {e}");
+                        logupload::trigger_once(LogUploadReason::Connect, "session");
                         self.notify(format!("offline: {e}"), true);
                         self.connect_error = Some(e);
                     }
@@ -780,7 +790,10 @@ impl App {
             self.status = ctl.player().status().borrow().clone();
             self.status_at = Instant::now();
         }
-        if let PlayerEvent::Error { track_id, message, .. } = ev {
+        if let PlayerEvent::Error { track_id, message, kind } = ev {
+            if *kind != PlaybackErrorKind::Unavailable {
+                logupload::trigger(LogUploadReason::Playback, "player error");
+            }
             self.notify(format!("can't play {track_id}: {message}"), true);
         }
         if !matches!(ev, PlayerEvent::Playing { .. }) || self.top().kind == PageKind::Tab(Tab::Queue) {
@@ -864,6 +877,19 @@ impl App {
             (Some("spotify"), Some("user"), _) if uri.ends_with(":collection") => Some("Liked Songs".into()),
             _ => None,
         }
+    }
+
+    fn upload_logs(&mut self) {
+        if !logupload::enabled() {
+            info!("upload logs (key): {}", logupload::off_text());
+            return self.notify(logupload::off_text(), true);
+        }
+        info!("upload logs (key)");
+        self.notify("uploading logs…".into(), false);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Msg::LogsUploaded(logupload::upload_now().await));
+        });
     }
 
     pub fn notify(&mut self, text: String, error: bool) {
@@ -1379,6 +1405,7 @@ impl App {
             TabMadeForYou => self.switch_tab(Tab::MadeForYou),
             TabQueue => self.switch_tab(Tab::Queue),
             Help => self.help = Some(self::Help::default()),
+            UploadLogs => self.upload_logs(),
             Cancel => {
                 if self.top().kind == PageKind::NowPlaying {
                     self.toggle_now_playing();
@@ -1768,6 +1795,7 @@ impl App {
             }
             RemoteMsg::CmdDone { label, to, result } => {
                 if let Err(e) = &result {
+                    logupload::trigger(LogUploadReason::Connect, "remote command failed");
                     self.notify(format!("{label} on {to}: {e}"), true);
                 }
                 self.remote.command_done(result, &label);
@@ -1775,6 +1803,7 @@ impl App {
             }
             RemoteMsg::Transferred { id, result } => {
                 if let Some(e) = self.remote.transfer_answered(id, result, self.local_play()) {
+                    logupload::trigger(LogUploadReason::Connect, "transfer failed");
                     self.transfer_failed(e);
                 }
                 self.refresh_queue_page();
@@ -1809,6 +1838,7 @@ impl App {
                     Err(e) => {
                         self.jam_read_failed = true;
                         warn!("reading the Jam ({cause}) failed: {e}");
+                        logupload::trigger_once(LogUploadReason::Jam, "jam read");
                     }
                 }
                 if let Some(cause) = self.jam_reread.take() {
@@ -1832,6 +1862,7 @@ impl App {
             }
             RemoteMsg::Left { result: Err(e) } => {
                 warn!("leaving the Jam failed: {e}");
+                logupload::trigger(LogUploadReason::Jam, "leaving the Jam failed");
                 self.notify(format!("leaving the Jam failed: {e}"), true);
             }
         }

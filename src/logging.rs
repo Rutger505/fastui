@@ -37,13 +37,23 @@ pub fn directives(env: Option<&str>, config: Option<&str>) -> (String, &'static 
     }
 }
 
-/// Keep the guard alive for the whole process: dropping it flushes and stops the writer.
-pub fn init(log_file: &Path, config_level: Option<&str>, stderr: bool) -> Result<WorkerGuard> {
+pub struct Logging {
+    /// Keep alive for the whole process: dropping it flushes and stops the writer.
+    pub guard: WorkerGuard,
+    /// `fastui.log` was renamed to `fastui.log.1` (the log upload marker follows it).
+    pub rotated: bool,
+    /// Effective filter directives.
+    pub filter: String,
+}
+
+pub fn init(log_file: &Path, config_level: Option<&str>, stderr: bool) -> Result<Logging> {
+    let mut rotated = false;
     if let Ok(meta) = std::fs::metadata(log_file)
         && meta.len() > MAX_LOG_BYTES
     {
         let old = log_file.with_extension("log.1");
         std::fs::rename(log_file, &old).with_context(|| format!("rotating {}", log_file.display()))?;
+        rotated = true;
     }
     let file = OpenOptions::new()
         .create(true)
@@ -56,6 +66,7 @@ pub fn init(log_file: &Path, config_level: Option<&str>, stderr: bool) -> Result
     let parsed = EnvFilter::try_new(&filter);
     let bad = parsed.is_err();
     let filter_layer = parsed.unwrap_or_else(|_| EnvFilter::new(DEFAULT));
+    let effective = if bad { DEFAULT.to_string() } else { filter.clone() };
 
     let file_layer = fmt::layer().with_writer(writer).with_ansi(false).with_target(true);
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr());
@@ -71,7 +82,7 @@ pub fn init(log_file: &Path, config_level: Option<&str>, stderr: bool) -> Result
     } else {
         tracing::debug!("log filter {filter:?} from {source}");
     }
-    Ok(guard)
+    Ok(Logging { guard, rotated, filter: format!("{effective} ({source})") })
 }
 
 #[cfg(test)]

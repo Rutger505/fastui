@@ -5,6 +5,7 @@ pub mod connect;
 pub mod controller;
 pub mod covers;
 pub mod logging;
+pub mod logupload;
 pub mod models;
 pub mod mpris;
 pub mod paths;

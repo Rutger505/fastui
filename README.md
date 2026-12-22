@@ -84,6 +84,7 @@ typing in the search box; Escape is never needed for that): plain `h`/`l` never 
 - `S`: save/unsave the open album, follow/unfollow the open artist (whatever row is selected);
   on other pages the selected album/artist row
 - `ga`/`gr`: album/artist of the selected (else playing) track; `gp`: what's playing
+- `gl`: upload the log now (Log upload); the status line shows the object key or the error
 - `i`: now playing view; `1`-`8`: tabs; `R`: reload the page; `?`: all keys, grouped by category (`/` in there filters by key, description or category); `q`/Esc: close the now playing view, help or a picker; `<C-c>`: quit
 
 ## MPRIS (media keys, playerctl, bars)

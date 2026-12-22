@@ -14,7 +14,7 @@ pub struct Paths {
     pub data_dir: PathBuf,
     /// `~/.cache/fastui`: audio cache (`audio/`), covers (`covers/`), library snapshots.
     pub cache_dir: PathBuf,
-    /// `~/.local/state/fastui`: fastui.log.
+    /// `~/.local/state/fastui`: fastui.log, state.json, log_upload.json.
     pub state_dir: PathBuf,
 }
 
@@ -62,6 +62,11 @@ impl Paths {
     /// App-written settings (last volume), never `config.toml` (`state`).
     pub fn state_file(&self) -> PathBuf {
         self.state_dir.join("state.json")
+    }
+
+    /// Log upload marker, recent attempts, pending reasons, crash flag (`logupload`).
+    pub fn log_upload_file(&self) -> PathBuf {
+        self.state_dir.join("log_upload.json")
     }
 
     pub fn covers_dir(&self) -> PathBuf {

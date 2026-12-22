@@ -16,6 +16,7 @@ use fastui::paths::Paths;
 use fastui::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use fastui::spotify::{self, Spotify};
 use fastui::logging;
+use fastui::logupload;
 use fastui::tui;
 use fastui::update;
 
@@ -62,6 +63,8 @@ enum Cmd {
     UpdateListen,
     /// Installed vs latest commit, failed-update state, listener unit state.
     UpdateStatus,
+    /// Upload the log now (lines since the last upload) to the log bucket; prints the object key.
+    UploadLogs,
     /// Write and enable the systemd user unit `fastui-update` (auto-update listener).
     Setup {
         /// Also (re)start it now.
@@ -98,8 +101,12 @@ fn run(cli: Cli, started: Instant) -> Result<()> {
     let headless = cli.cmd.is_some();
     let update = cli.cmd.as_ref().is_some_and(Cmd::is_update);
     let stderr = update || (headless && std::env::var_os("FASTUI_STDERR_LOG").is_some());
-    let log_guard = logging::init(&paths.log_file(), config.log_level.as_deref(), stderr)?;
+    let logs = logging::init(&paths.log_file(), config.log_level.as_deref(), stderr)?;
+    let log_guard = logs.guard;
     info!("fastui {VERSION} starting, data {}", paths.data_dir.display());
+    if logs.rotated {
+        logupload::on_rotated(&paths.log_upload_file());
+    }
     if let Some(cmd) = cli.cmd.as_ref().filter(|c| c.is_update()) {
         let result = run_update_cmd(cmd, &paths);
         match result {
@@ -117,7 +124,7 @@ fn run(cli: Cli, started: Instant) -> Result<()> {
     }
     let _log_guard = log_guard;
     // Logged while the log guard is still alive.
-    let result = run_cmd(cli.cmd, paths, config, started);
+    let result = run_cmd(cli.cmd, paths, config, started, &logs.filter);
     if let Err(e) = &result {
         error!("fatal: {e:#}");
     }
@@ -141,7 +148,11 @@ fn run_update_cmd(cmd: &Cmd, paths: &Paths) -> Result<Option<std::path::PathBuf>
     })
 }
 
-fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config, started: Instant) -> Result<()> {
+fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config, started: Instant, log_filter: &str) -> Result<()> {
+    let uploader = logupload::Uploader::from_env(&paths, log_filter);
+    if uploader.is_some() {
+        logupload::install_crash_hook(paths.log_upload_file());
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("fastui-rt")
@@ -150,12 +161,19 @@ fn run_cmd(cmd: Option<Cmd>, paths: Paths, config: Config, started: Instant) -> 
         .context("starting the tokio runtime")?;
     let Some(cmd) = cmd else {
         let null_sink = std::env::var_os("FASTUI_NULL_SINK").is_some_and(|v| v != "0" && !v.is_empty());
-        return tui::run(&rt, paths, config, tui::Options { null_sink, started });
+        return tui::run(&rt, paths, config, tui::Options { null_sink, started, uploader });
     };
+    if let Cmd::UploadLogs = cmd {
+        let uploader = uploader.with_context(logupload::off_text)?;
+        let key = rt.block_on(uploader.upload_manual()).context("log upload failed")?;
+        println!("uploaded {}/{key}", uploader.bucket());
+        return Ok(());
+    }
     rt.block_on(async move {
         let core = spotify::open_core(&paths, config.audio_cache_mb)?;
         match cmd {
             Cmd::Update | Cmd::UpdateListen | Cmd::UpdateStatus | Cmd::Setup { .. } => unreachable!("handled in run"),
+            Cmd::UploadLogs => unreachable!("handled above"),
             Cmd::Login => {
                 let user = spotify::login(&core).await?;
                 println!("Logged in as {user}. Credentials: {}", paths.data_dir.display());
