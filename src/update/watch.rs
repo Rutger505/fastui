@@ -1,6 +1,6 @@
 //! Running TUI: notices when `update-listen` replaced its binary with another build, so the
 //! status line can ask for a restart. Only finished installs count (the binary on disk reports a
-//! different `--build-commit`); a newer main that isn't built yet shows nothing.
+//! different `--build-commit`); a newer release that isn't installed yet shows nothing.
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};

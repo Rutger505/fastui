@@ -1,7 +1,7 @@
 //! `fastui update-listen`: long-running update checker for the systemd user unit (setup.rs).
-//! Check = `git ls-remote` main vs the commit of the INSTALLED binary (`--build-commit`, not this
-//! process's own: after an update this process is the old build until it re-execs). Any push to
-//! main triggers a check; any differing commit updates (no "did the app change" filter).
+//! Check = commit of the latest release vs the commit of the INSTALLED binary (`--build-commit`, not
+//! this process's own: after an update this process is the old build until it re-execs). Any
+//! differing commit updates.
 //! Wakes: start, ntfy push/(re)connect (push.rs), every POLL. Failed checks before the first
 //! success (boot without DNS): STARTUP_RETRY doubling to RETRY; later ones: RETRY.
 //! Outdated: `fastui update` as transient unit `fastui-update-run` when running under systemd,
@@ -25,15 +25,13 @@ pub const UPDATE_UNIT: &str = "fastui-update-run";
 const POLL: Duration = Duration::from_secs(30 * 60);
 const RETRY: Duration = Duration::from_secs(5 * 60);
 const STARTUP_RETRY: Duration = Duration::from_secs(5);
-const MAX_UPDATE: Duration = Duration::from_secs(60 * 60);
+const MAX_UPDATE: Duration = Duration::from_secs(15 * 60);
 /// Waits are checked against the wall clock this often: tokio's timer stops during suspend.
 const TICK: Duration = Duration::from_secs(60);
-/// Passed on to the transient unit: the user manager's environment may lack the toolchain.
-const PASS_ENV: [&str; 11] = [
+/// Passed on to the transient unit: the user manager's environment may lack these.
+const PASS_ENV: [&str; 9] = [
     "PATH",
     "CARGO_HOME",
-    "RUSTUP_HOME",
-    "RUSTUP_TOOLCHAIN",
     "CARGO_INSTALL_ROOT",
     "RUST_LOG",
     super::URL_ENV,
@@ -101,7 +99,7 @@ async fn wait_next(wait: Duration, pushed: &Notify) -> Wake {
 /// Runs until an update succeeded; returns the binary to re-exec.
 pub async fn run(paths: &Paths) -> Result<PathBuf> {
     let target = Target::detect()?;
-    let url = super::source_url();
+    let url = super::manifest_url();
     if !target.from_exe {
         warn!(exe = %super::current_exe()?.display(), "listener isn't running from a cargo install root: checking {}", target.bin.display());
     }
@@ -133,8 +131,8 @@ pub async fn run(paths: &Paths) -> Result<PathBuf> {
 
 /// One check (+ update when outdated): outcome, failed-commit wait, log line.
 async fn check(target: &Target, paths: &Paths, url: &str) -> (Outcome, Option<Duration>, String) {
-    let latest = match super::latest_main(url).await {
-        Ok(l) => l,
+    let latest = match super::release::latest(url).await {
+        Ok(r) => r,
         Err(e) => return (Outcome::CheckFailed, None, format!("update check failed: {e:#}")),
     };
     let installed = match super::installed_commit(&target.bin).await {
@@ -144,21 +142,21 @@ async fn check(target: &Target, paths: &Paths, url: &str) -> (Outcome, Option<Du
             None
         }
     };
-    if installed.as_deref() == Some(latest.as_str()) {
-        return (Outcome::UpToDate, None, format!("fastui up to date ({})", short(&latest)));
+    if installed.as_deref() == Some(latest.commit.as_str()) {
+        return (Outcome::UpToDate, None, format!("fastui up to date ({})", latest.label()));
     }
     let from = installed.as_deref().map_or("unknown", short).to_string();
     let now = SystemTime::now();
-    if let Some(wait) = super::load_failed(paths).and_then(|f| f.wait_for(&latest, now)) {
-        let detail = format!("update {from} -> {} failed recently: retry in {} min", short(&latest), wait.as_secs().div_ceil(60));
+    if let Some(wait) = super::load_failed(paths).and_then(|f| f.wait_for(&latest.commit, now)) {
+        let detail = format!("update {from} -> {} failed recently: retry in {} min", latest.label(), wait.as_secs().div_ceil(60));
         return (Outcome::Held, Some(wait), detail);
     }
-    info!(from = %from, to = short(&latest), "update available: updating");
+    info!(from = %from, to = %latest.label(), "update available: updating");
     let t = Instant::now();
     let res = match run_update(target).await {
         // The update may have been a no-op (another one won the race): verify what's installed.
         Ok(()) => super::installed_commit(&target.bin).await.and_then(|c| {
-            if c == latest { Ok(()) } else { bail!("installed build is {} after the update, expected {}", short(&c), short(&latest)) }
+            if c == latest.commit { Ok(()) } else { bail!("installed build is {} after the update, expected {}", short(&c), latest.label()) }
         }),
         Err(e) => Err(e),
     };
@@ -166,13 +164,13 @@ async fn check(target: &Target, paths: &Paths, url: &str) -> (Outcome, Option<Du
     match res {
         Ok(()) => {
             super::clear_failed(paths);
-            (Outcome::Updated, None, format!("updated {from} -> {} in {secs} s", short(&latest)))
+            (Outcome::Updated, None, format!("updated {from} -> {} in {secs} s", latest.label()))
         }
         Err(e) => {
-            super::save_failed(paths, &Failed { target: latest.clone(), at: SystemTime::now() });
+            super::save_failed(paths, &Failed { target: latest.commit.clone(), at: SystemTime::now() });
             let detail = format!(
                 "update {from} -> {} failed after {secs} s: {e:#}; retry in {} min (a newer commit at once)",
-                short(&latest),
+                latest.label(),
                 FAILED_BACKOFF.as_secs() / 60
             );
             (Outcome::UpdateFailed, Some(FAILED_BACKOFF), detail)
@@ -181,7 +179,7 @@ async fn check(target: &Target, paths: &Paths, url: &str) -> (Outcome, Option<Du
 }
 
 /// Runs `<fastui> update` and waits for it. Under systemd (INVOCATION_ID set): transient unit,
-/// so the build has its own journal + cgroup; otherwise a child process.
+/// so it has its own journal + cgroup; otherwise a child process.
 async fn run_update(target: &Target) -> Result<()> {
     // The installed binary has the newest updater; not installed yet: this one.
     let bin: PathBuf = if target.bin.is_file() { target.bin.clone() } else { super::current_exe()? };

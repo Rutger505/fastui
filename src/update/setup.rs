@@ -19,12 +19,12 @@ fn word(s: &str) -> String {
     if e.chars().any(char::is_whitespace) { format!("\"{e}\"") } else { e }
 }
 
-/// PATH for the unit: the user manager's own PATH usually lacks ~/.cargo/bin. Directories of
-/// `cargo` and of the installed fastui first, then the system dirs (git).
-pub fn unit_path(cargo_dir: Option<&Path>, bin_dir: Option<&Path>) -> String {
+/// PATH for the unit: the installed fastui's directory (the user manager's own PATH usually lacks
+/// ~/.cargo/bin), then the system dirs (systemctl, systemd-run).
+pub fn unit_path(bin_dir: Option<&Path>) -> String {
     let mut dirs: Vec<String> = Vec::new();
     let sys = ["/usr/local/bin", "/usr/bin", "/bin"];
-    for d in cargo_dir.into_iter().chain(bin_dir).filter_map(Path::to_str).chain(sys) {
+    for d in bin_dir.into_iter().filter_map(Path::to_str).chain(sys) {
         if !d.is_empty() && !dirs.iter().any(|x| x == d) {
             dirs.push(d.to_string());
         }
@@ -36,7 +36,7 @@ pub fn unit_text(bin: &Path, env: &[(String, String)]) -> String {
     let mut s = String::from(
         "# Written by `fastui setup`; rerun it instead of editing.\n\
          [Unit]\n\
-         Description=fastui auto-update (GitHub main)\n\
+         Description=fastui auto-update (GitHub releases)\n\
          Wants=network-online.target\n\
          After=network-online.target\n\
          \n\
@@ -48,11 +48,6 @@ pub fn unit_text(bin: &Path, env: &[(String, String)]) -> String {
     }
     s.push_str("Restart=on-failure\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n");
     s
-}
-
-fn which(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|f| f.is_file()))
 }
 
 fn unit_dir() -> Result<PathBuf> {
@@ -76,21 +71,15 @@ fn systemctl(args: &[&str]) -> Result<()> {
 pub fn run(now: bool) -> Result<()> {
     let target = Target::detect()?;
     if !target.bin.is_file() {
-        bail!("{} not found: install fastui with `cargo install` first", target.bin.display());
+        bail!("{} not found: install fastui there first (README)", target.bin.display());
     }
     if !target.from_exe {
         warn!(exe = %super::current_exe()?.display(), "setup isn't running from the installed fastui: the unit uses {}", target.bin.display());
     }
-    let cargo = which("cargo");
-    if cargo.is_none() {
-        warn!("cargo not on PATH: updates will fail until it is");
-    }
-    let mut env = vec![("PATH".to_string(), unit_path(cargo.as_deref().and_then(Path::parent), target.bin.parent()))];
-    // Non-default toolchain locations the updater needs.
-    for var in ["CARGO_HOME", "RUSTUP_HOME"] {
-        if let Ok(v) = std::env::var(var) {
-            env.push((var.to_string(), v));
-        }
+    let mut env = vec![("PATH".to_string(), unit_path(target.bin.parent()))];
+    // Where `fastui update` installs when the binary isn't in a cargo install root.
+    if let Ok(v) = std::env::var("CARGO_HOME") {
+        env.push(("CARGO_HOME".to_string(), v));
     }
     let text = unit_text(&target.bin, &env);
     let dir = unit_dir()?;
@@ -142,7 +131,7 @@ mod tests {
 
     #[test]
     fn path_dedups() {
-        assert_eq!(unit_path(Some(Path::new("/h/.cargo/bin")), Some(Path::new("/h/.cargo/bin"))), "/h/.cargo/bin:/usr/local/bin:/usr/bin:/bin");
-        assert_eq!(unit_path(Some(Path::new("/usr/bin")), None), "/usr/bin:/usr/local/bin:/bin");
+        assert_eq!(unit_path(Some(Path::new("/h/.cargo/bin"))), "/h/.cargo/bin:/usr/local/bin:/usr/bin:/bin");
+        assert_eq!(unit_path(Some(Path::new("/usr/bin"))), "/usr/bin:/usr/local/bin:/bin");
     }
 }

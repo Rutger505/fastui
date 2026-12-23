@@ -1,7 +1,7 @@
-//! Push trigger for the update check: a GitHub webhook posts `<ref> <after-sha>` to a public
-//! ntfy.sh topic on every push (same template as workstation-connect); this task streams the
-//! topic and wakes the check on a push to main and on every (re)connect (covers pushes missed
-//! while disconnected). The check itself stays in `listen` (a wake during a check is kept as one
+//! Push trigger for the update check: a GitHub webhook posts `<action> <tag>` to a public ntfy.sh
+//! topic on every release event (same template as workstation-connect); this task streams the
+//! topic and wakes the check on `published` and on every (re)connect (covers releases missed while
+//! disconnected). The check itself stays in `listen` (a wake during a check is kept as one
 //! Notify permit).
 
 use std::sync::Arc;
@@ -12,9 +12,9 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use tracing::{debug, info, trace, warn};
 
-use super::{MAIN_REF, short};
-
-/// Public repo: the topic isn't a secret, only a push notice (ref + sha) lands there.
+/// Release event action that means "assets are up, this is the latest".
+const PUBLISHED: &str = "published";
+/// Public repo: the topic isn't a secret, only release notices (action + tag) land there.
 pub const TOPIC: &str = "rutger505-fastui-e62425a0940f322f";
 /// ntfy sends a keepalive every ~45 s: silence this long = dead link (suspend, network switch).
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -28,8 +28,8 @@ const MAX_LINE: usize = 64 * 1024;
 pub enum Event {
     Open,
     Keepalive,
-    /// Push notice: ref and (when present) the new sha.
-    Message { git_ref: String, sha: Option<String> },
+    /// Release notice.
+    Message { action: String, tag: String },
     /// Unknown event type (e.g. `poll_request`).
     Other(String),
 }
@@ -42,9 +42,8 @@ pub fn parse_line(line: &str) -> Option<Event> {
         "keepalive" => Event::Keepalive,
         "message" => {
             let mut words = v["message"].as_str().unwrap_or_default().split_whitespace();
-            let git_ref = words.next().unwrap_or_default().to_string();
-            let sha = words.next().filter(|s| super::is_sha(s)).map(str::to_ascii_lowercase);
-            Event::Message { git_ref, sha }
+            let mut next = || words.next().unwrap_or_default().to_string();
+            Event::Message { action: next(), tag: next() }
         }
         other => Event::Other(other.to_string()),
     })
@@ -54,7 +53,7 @@ pub fn parse_line(line: &str) -> Option<Event> {
 pub fn triggers(ev: &Event) -> bool {
     match ev {
         Event::Open => true,
-        Event::Message { git_ref, .. } => git_ref == MAIN_REF,
+        Event::Message { action, .. } => action == PUBLISHED,
         Event::Keepalive | Event::Other(_) => false,
     }
 }
@@ -145,14 +144,8 @@ fn handle(line: &str, pushed: &Notify, fails: &mut u32, backoff: &mut Duration) 
             *backoff = BACKOFF_MIN;
         }
         Event::Keepalive => trace!("update push stream: keepalive"),
-        Event::Message { git_ref, sha } => {
-            let sha = sha.as_deref().map_or("?", short);
-            if triggers(&ev) {
-                debug!(git_ref = %git_ref, sha, "push to main: checking");
-            } else {
-                debug!(git_ref = %git_ref, sha, "push not to main: ignored");
-            }
-        }
+        Event::Message { action, tag } if triggers(&ev) => debug!(%action, %tag, "release published: checking"),
+        Event::Message { action, tag } => debug!(%action, %tag, "other notice: ignored"),
         Event::Other(t) => debug!(event = %t, "update push stream: event ignored"),
     }
     if triggers(&ev) {
@@ -164,35 +157,28 @@ fn handle(line: &str, pushed: &Notify, fails: &mut u32, backoff: &mut Duration) 
 mod tests {
     use super::*;
 
-    const A: &str = "0123456789abcdef0123456789abcdef01234567";
-
-    fn msg(r: &str, sha: Option<&str>) -> Event {
-        Event::Message { git_ref: r.into(), sha: sha.map(Into::into) }
+    fn msg(action: &str, tag: &str) -> Event {
+        Event::Message { action: action.into(), tag: tag.into() }
     }
 
     #[test]
     fn parses_events() {
         assert_eq!(parse_line(r#"{"id":"a","time":1,"event":"open","topic":"t"}"#), Some(Event::Open));
         assert_eq!(parse_line("{\"event\":\"keepalive\",\"topic\":\"t\"}\n"), Some(Event::Keepalive));
-        assert_eq!(
-            parse_line(&format!(r#"{{"event":"message","message":"refs/heads/main {}"}}"#, A.to_uppercase())),
-            Some(msg("refs/heads/main", Some(A)))
-        );
-        assert_eq!(parse_line(r#"{"event":"message","message":"refs/heads/main d3e27d4"}"#), Some(msg("refs/heads/main", None)));
+        assert_eq!(parse_line(r#"{"event":"message","message":"published v12"}"#), Some(msg("published", "v12")));
         assert_eq!(parse_line(r#"{"event":"poll_request"}"#), Some(Event::Other("poll_request".into())));
         assert_eq!(parse_line("not json"), None);
         assert_eq!(parse_line(r#"{"message":"x"}"#), None);
-        assert_eq!(parse_line(r#"{"event":"message"}"#), Some(msg("", None)));
+        assert_eq!(parse_line(r#"{"event":"message"}"#), Some(msg("", "")));
     }
 
     #[test]
-    fn only_open_and_main_trigger() {
+    fn only_open_and_published_trigger() {
         assert!(triggers(&Event::Open));
-        assert!(triggers(&msg("refs/heads/main", Some(A))));
-        assert!(!triggers(&msg("refs/heads/update", Some(A))));
-        assert!(!triggers(&msg("refs/tags/v1", None)));
-        assert!(!triggers(&msg("refs/heads/main-old", None)));
-        assert!(!triggers(&msg("", None)));
+        assert!(triggers(&msg("published", "v12")));
+        assert!(!triggers(&msg("created", "v12")));
+        assert!(!triggers(&msg("released", "v12")));
+        assert!(!triggers(&msg("", "")));
         assert!(!triggers(&Event::Keepalive));
         assert!(!triggers(&Event::Other("poll_request".into())));
     }
@@ -213,7 +199,7 @@ mod tests {
         // The stored permit makes this resolve at once.
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async { tokio::time::timeout(Duration::from_millis(10), n.notified()).await.unwrap() });
-        handle(r#"{"event":"message","message":"refs/heads/x"}"#, &n, &mut fails, &mut backoff);
+        handle(r#"{"event":"message","message":"created v1"}"#, &n, &mut fails, &mut backoff);
         assert!(rt.block_on(async { tokio::time::timeout(Duration::from_millis(10), n.notified()).await.is_err() }));
     }
 }
