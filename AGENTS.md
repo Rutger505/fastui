@@ -15,7 +15,6 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 ```
 
 - No `cargo fmt`: there's no rustfmt config and the code isn't rustfmt-formatted (it would rewrite nearly every file). Format by hand like the surrounding code (long lines are fine).
-- On the rocky VM, heavy cargo runs go through `buildq run -- <cmd>`.
 
 ## Map
 
@@ -112,5 +111,5 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - Followed artists: the core only lists ids; names come from artist pages (cached per artist in the snapshot). First load streams `Msg::Progress` with placeholder rows (`Artist::placeholder`, empty name) until fastify#22; never snapshot placeholders.
 - `p` always goes to the previous track; a remote's "previous" restarts after 3 s (`connect.rs`), like Spotify's clients. Don't unify them.
 - Update check compares the INSTALLED binary's `--build-commit`, never the running listener's `COMMIT` (stale after an update until it re-execs). Old binaries without `--build-commit` count as outdated.
-- `update-listen` picks `systemd-run` when INVOCATION_ID is set (any systemd unit, also e.g. buildq's): build output then lands in `journalctl --user -u fastui-update-run`, not on its stderr.
+- `update-listen` picks `systemd-run` when INVOCATION_ID is set (any systemd unit): build output then lands in `journalctl --user -u fastui-update-run`, not on its stderr.
 - User units can't really order after `network-online.target` (system target): the startup check backoff is what covers boot without DNS.
