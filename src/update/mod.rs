@@ -1,15 +1,15 @@
-//! Auto-update from GitHub main, modelled on workstation-connect's (README "Updates").
-//! - `fastui update` ([`install`]): shallow clone/fetch of main into `<cache>/src`, `cargo install
-//!   --path` with a kept target dir (only changed crates rebuild), then the installed binary's
-//!   `--build-commit` must equal the fetched commit.
-//! - `fastui update-listen` ([`listen`]): checks on start, on pushes to main ([`push`], ntfy) and
-//!   every 30 min; runs `fastui update` when main differs from the installed build.
+//! Auto-update from the latest GitHub release, modelled on workstation-connect's (README "Updates").
+//! - `fastui update` ([`install`]): downloads the release binary, verifies it (sha256, runs here,
+//!   `--build-commit`) and renames it over the installed one ([`release`]).
+//! - `fastui update-listen` ([`listen`]): checks on start, on published releases ([`push`], ntfy) and
+//!   every 30 min; runs `fastui update` when the release differs from the installed build.
 //! - `fastui setup` ([`setup`]): the systemd user unit running the listener.
 //! - `fastui update-status` ([`status`]).
 //! - Running TUI ([`watch`]): status line asks for a restart once a new build is installed.
 
 pub mod listen;
 pub mod push;
+pub mod release;
 pub mod setup;
 pub mod watch;
 
@@ -25,16 +25,14 @@ use crate::paths::Paths;
 
 /// This binary's commit (build.rs): 40 hex chars or "unknown".
 pub const COMMIT: &str = env!("FASTUI_COMMIT");
-pub const DEFAULT_URL: &str = "https://github.com/Rutger505/fastui";
-/// Source repo override (tests: a local bare repo with a `main` branch).
+pub const DEFAULT_URL: &str = "https://github.com/Rutger505/fastui/releases/latest/download/update.json";
+/// Release manifest override (tests: a local HTTP server).
 pub const URL_ENV: &str = "FASTUI_UPDATE_URL";
-pub const MAIN_REF: &str = "refs/heads/main";
 /// A failed update of the same commit is retried after this; a newer commit at once.
 pub const FAILED_BACKOFF: Duration = Duration::from_secs(30 * 60);
-const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn source_url() -> String {
+pub fn manifest_url() -> String {
     std::env::var(URL_ENV).ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| DEFAULT_URL.into())
 }
 
@@ -46,7 +44,7 @@ pub fn short(sha: &str) -> &str {
     if is_sha(sha) { &sha[..7] } else { sha }
 }
 
-/// The running binary. After `cargo install` replaced it, /proc reports "<path> (deleted)".
+/// The running binary. After an update replaced it, /proc reports "<path> (deleted)".
 pub fn current_exe() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("path of the running fastui")?;
     Ok(match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
@@ -98,34 +96,6 @@ impl Target {
         let bin = root.join("bin").join("fastui");
         Ok(Self { root, bin, from_exe })
     }
-}
-
-/// main's sha from `git ls-remote <url> refs/heads/main` output.
-pub fn parse_ls_remote(out: &str) -> Option<String> {
-    out.lines().find_map(|l| {
-        let (sha, name) = l.split_once('\t')?;
-        (name.trim() == MAIN_REF && is_sha(sha)).then(|| sha.to_ascii_lowercase())
-    })
-}
-
-/// main's sha via the git protocol (no GitHub API quota).
-pub async fn latest_main(url: &str) -> Result<String> {
-    let out = tokio::time::timeout(
-        LS_REMOTE_TIMEOUT,
-        Command::new("git")
-            .args(["ls-remote", url, MAIN_REF])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .with_context(|| format!("git ls-remote {url}: no answer in {} s", LS_REMOTE_TIMEOUT.as_secs()))?
-    .context("run git")?;
-    if !out.status.success() {
-        bail!("git ls-remote {url}: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    parse_ls_remote(&String::from_utf8_lossy(&out.stdout)).with_context(|| format!("git ls-remote {url}: no {MAIN_REF}"))
 }
 
 /// Commit embedded in the binary at `bin` (`--build-commit`). Err: missing, too old for the flag,
@@ -239,62 +209,26 @@ fn lock(cache: &Path) -> Result<std::fs::File> {
     Ok(f)
 }
 
-async fn run_ok(cmd: &mut Command, what: &str) -> Result<()> {
-    let t = Instant::now();
-    debug!("update: {what}");
-    let status = cmd.stdin(Stdio::null()).status().await.with_context(|| format!("start {what} (on PATH?)"))?;
-    if !status.success() {
-        bail!("{what}: {status}");
-    }
-    debug!(elapsed_ms = t.elapsed().as_millis() as u64, "update: {what} done");
-    Ok(())
-}
-
-async fn git_out(src: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").arg("-C").arg(src).args(args).stdin(Stdio::null()).output().await.context("run git")?;
-    if !out.status.success() {
-        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Shallow clone or fetch of main into `src`; returns the checked-out commit.
-async fn fetch(src: &Path, url: &str) -> Result<String> {
-    let git = || {
-        let mut c = Command::new("git");
-        c.env("GIT_TERMINAL_PROMPT", "0");
-        c
-    };
-    // A clone of another URL (override changed) is replaced, like a broken one.
-    let same_url = src.join(".git").exists() && git_out(src, &["remote", "get-url", "origin"]).await.is_ok_and(|u| u == url);
-    if !same_url {
-        if src.exists() {
-            info!(src = %src.display(), "update: replacing the source clone");
-            std::fs::remove_dir_all(src).with_context(|| format!("remove {}", src.display()))?;
+/// TRANSITIONAL (Dec 2026): updates used to compile here; drops that clone + build dir (GBs).
+/// Remove once every install downloads releases.
+fn remove_build_leftovers(cache: &Path) {
+    for dir in ["src", "target"].map(|d| cache.join(d)) {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => info!(dir = %dir.display(), "leftovers of compiled updates removed"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!("remove {}: {e}", dir.display()),
         }
-        run_ok(git().args(["clone", "--quiet", "--depth", "1", "--branch", "main", url]).arg(src), "git clone").await?;
-    } else {
-        run_ok(git().arg("-C").arg(src).args(["fetch", "--quiet", "--depth", "1", "origin", "main"]), "git fetch").await?;
-        run_ok(git().arg("-C").arg(src).args(["checkout", "--quiet", "--force", "-B", "main", "FETCH_HEAD"]), "git checkout").await?;
-        // Leftovers would end up in the build; the clone is ours.
-        run_ok(git().arg("-C").arg(src).args(["clean", "--quiet", "-ffdx"]), "git clean").await?;
     }
-    let head = git_out(src, &["rev-parse", "HEAD"]).await?;
-    if !is_sha(&head) {
-        bail!("git rev-parse HEAD in {}: {head:?}", src.display());
-    }
-    Ok(head.to_ascii_lowercase())
 }
 
 /// `fastui update`.
 pub async fn install(paths: &Paths) -> Result<()> {
     let t = Instant::now();
-    let url = source_url();
+    let url = manifest_url();
     let target = Target::detect()?;
-    info!(running = short(COMMIT), root = %target.root.display(), %url, "update: installing main");
+    info!(running = short(COMMIT), root = %target.root.display(), %url, "update: installing the latest release");
     let _lock = lock(&paths.cache_dir)?;
-    let src = paths.cache_dir.join("src");
-    let head = fetch(&src, &url).await?;
+    let release = release::latest(&url).await?;
     let before = match installed_commit(&target.bin).await {
         Ok(c) => Some(c),
         Err(e) => {
@@ -302,63 +236,43 @@ pub async fn install(paths: &Paths) -> Result<()> {
             None
         }
     };
-    if before.as_deref() == Some(head.as_str()) {
-        info!(commit = short(&head), "update: already up to date");
-        println!("fastui is up to date ({}, {})", short(&head), target.bin.display());
+    if before.as_deref() == Some(release.commit.as_str()) {
+        info!(release = %release.label(), "update: already up to date");
+        println!("fastui is up to date ({}, {})", release.label(), target.bin.display());
+        remove_build_leftovers(&paths.cache_dir);
         return Ok(());
     }
     let from = before.as_deref().map_or("unknown", short).to_string();
-    info!(from = %from, to = short(&head), "update: building");
-    println!("Updating fastui {from} -> {} in {}", short(&head), target.root.display());
-    let target_dir = paths.cache_dir.join("target");
-    run_ok(
-        Command::new("cargo")
-            .args(["install", "--locked", "--force", "--path"])
-            .arg(&src)
-            .arg("--root")
-            .arg(&target.root)
-            .arg("--target-dir")
-            .arg(&target_dir),
-        "cargo install",
-    )
-    .await?;
-    // Guard against a stale build: the binary just installed must report the fetched commit.
-    let after = installed_commit(&target.bin).await?;
-    if after != head {
-        bail!(
-            "installed build is {}, expected {} (stale build: delete {} and retry)",
-            short(&after),
-            short(&head),
-            target_dir.display()
-        );
-    }
-    let secs = t.elapsed().as_secs();
-    info!(from = %from, to = short(&head), elapsed_secs = secs, "update done");
-    println!("fastui updated to {} ({} s). A running TUI keeps the old version until restarted.", short(&head), secs);
+    info!(from = %from, to = %release.label(), "update: downloading");
+    println!("Updating fastui {from} -> {} in {}", release.label(), target.root.display());
+    release::install(&release, &target.bin).await?;
+    remove_build_leftovers(&paths.cache_dir);
+    info!(from = %from, to = %release.label(), elapsed_secs = t.elapsed().as_secs(), "update done");
+    println!("fastui updated to {}. A running TUI keeps the old version until restarted.", release.label());
     Ok(())
 }
 
-/// `fastui update-status`: installed vs latest main, failed state, listener unit.
+/// `fastui update-status`: installed vs latest release, failed state, listener unit.
 pub async fn status(paths: &Paths) -> Result<()> {
     let target = Target::detect()?;
     let installed = installed_commit(&target.bin).await;
-    let latest = latest_main(&source_url()).await;
+    let latest = release::latest(&manifest_url()).await;
     println!("running    {} ({})", short(COMMIT), current_exe()?.display());
     match &installed {
         Ok(c) => println!("installed  {} ({})", short(c), target.bin.display()),
         Err(e) => println!("installed  unknown: {e:#}"),
     }
     match &latest {
-        Ok(c) => println!("latest     {} (main of {})", short(c), source_url()),
+        Ok(r) => println!("latest     {}", r.label()),
         Err(e) => println!("latest     unknown: {e:#}"),
     }
     let state = match (&installed, &latest) {
-        (Ok(i), Ok(l)) if i == l => "up to date".to_string(),
-        (_, Ok(l)) => match load_failed(paths).and_then(|f| f.wait_for(l, SystemTime::now()).map(|w| (f, w))) {
-            Some((_, wait)) => format!("update to {} failed, retry in {} min", short(l), wait.as_secs().div_ceil(60)),
+        (Ok(i), Ok(l)) if *i == l.commit => "up to date".to_string(),
+        (_, Ok(l)) => match load_failed(paths).and_then(|f| f.wait_for(&l.commit, SystemTime::now()).map(|w| (f, w))) {
+            Some((_, wait)) => format!("update to {} failed, retry in {} min", l.label(), wait.as_secs().div_ceil(60)),
             None => "update available".to_string(),
         },
-        (_, Err(_)) => "unknown (latest main unreachable)".to_string(),
+        (_, Err(_)) => "unknown (latest release unreachable)".to_string(),
     };
     println!("state      {state}");
     let listener = match std::process::Command::new("systemctl").args(["--user", "is-active", setup::UNIT]).output() {
@@ -378,15 +292,6 @@ mod tests {
 
     const A: &str = "0123456789abcdef0123456789abcdef01234567";
     const B: &str = "fedcba9876543210fedcba9876543210fedcba98";
-
-    #[test]
-    fn parses_ls_remote() {
-        assert_eq!(parse_ls_remote(&format!("{A}\trefs/heads/main\n")), Some(A.into()));
-        assert_eq!(parse_ls_remote(&format!("{B}\trefs/heads/mainx\n{A}\trefs/heads/main\n")), Some(A.into()));
-        assert_eq!(parse_ls_remote(&format!("{}\trefs/heads/main\n", A.to_uppercase())), Some(A.into()));
-        assert_eq!(parse_ls_remote("abc\trefs/heads/main\n"), None);
-        assert_eq!(parse_ls_remote(""), None);
-    }
 
     #[test]
     fn failed_roundtrip_and_backoff() {

@@ -10,16 +10,20 @@ and remote control of other Connect devices and Jams; MPRIS (media keys, `player
 
 ## Install
 
-Requirements: Rust (stable, see `rust-version` in Cargo.toml), ALSA headers (`alsa-lib`; PipeWire
-plays it through `pipewire-alsa`), git.
+Release binary: x86_64 Linux, glibc >= 2.39, `alsa-lib` (PipeWire plays it through `pipewire-alsa`).
 
 ```bash
-cargo install --locked --git https://github.com/Rutger505/fastui && fastui setup --now
+mkdir -p ~/.cargo/bin
+curl -fL https://github.com/Rutger505/fastui/releases/latest/download/fastui -o ~/.cargo/bin/fastui
+chmod +x ~/.cargo/bin/fastui && ~/.cargo/bin/fastui setup --now
 fastui login     # opens the browser (xdg-open; the URL is printed too)
 fastui --version # version + git commit
 ```
 
-`--locked` matters: `vergen` is pinned to 9.0.6 in Cargo.lock (9.1 breaks librespot's build.rs).
+From source instead: Rust (stable, see `rust-version` in Cargo.toml), ALSA headers, git, then
+`cargo install --locked --git https://github.com/Rutger505/fastui`. `--locked` matters: `vergen` is
+pinned to 9.0.6 in Cargo.lock (9.1 breaks librespot's build.rs). Auto-updates replace it with releases.
+
 `fastui setup --now` enables auto-updates (below); skip it to update by hand with `fastui update`.
 
 ## Use
@@ -137,41 +141,40 @@ Indicator: the bar title says `⇄ on <device>` / `⇄ on Jam · <host> on <devi
 
 ## Updates
 
-fastui follows GitHub `main`; every push to main is a release.
+Every push to `main` that touches more than docs is a release: `.github/workflows/release.yml` tests
+and builds it and publishes GitHub release `v<n>` (n = first-parent commits on main) with the
+binary `fastui` (x86_64, glibc >= 2.39) and the manifest `update.json` (`version`, `commit`,
+`url`, `sha256`, `size`). A red build publishes nothing; a newer push cancels a running build.
 
-- `fastui update`: shallow clone/fetch of main into `~/.cache/fastui/src`, then `cargo install
-  --path <src> --locked --force --target-dir ~/.cache/fastui/target` (kept build cache: only
-  changed crates rebuild, ~2 min for a fastui-only change). Installs into the cargo root the
-  running fastui lives in (`<root>/bin/fastui`), else cargo's default root (CARGO_INSTALL_ROOT,
-  CARGO_HOME, `~/.cargo`; a cargo config `install.root` isn't read). Afterwards the installed
-  binary's commit (hidden `--build-commit`) must equal the fetched one, else it fails. Already up
-  to date: says so, exit 0. One at a time (`~/.cache/fastui/update.lock`; a second one waits,
-  then usually finds nothing to do). A running TUI keeps running the old binary, but notices the
-  new build (its binary's mtime, checked every 30 s, then `--build-commit`): a notice plus
-  `new version installed: restart` on the right of the status line. A newer main that isn't
-  installed yet shows nothing.
-- `fastui update-listen`: the checker, run by the systemd user unit `fastui-update`. Check =
-  `git ls-remote` main vs the commit of the installed binary (`<root>/bin/fastui
-  --build-commit`). When: at start (failed checks retry after 5 s, doubling up to 5 min, until
-  one succeeds: boot without DNS; later failures retry after 5 min), on every push to main (GitHub
-  webhook → ntfy.sh topic `rutger505-fastui-e62425a0940f322f`, message `{{.ref}} {{.after}}`;
-  other refs ignored), on every (re)connect of that stream, and every 30 min as fallback. Any
-  differing commit updates (no filter on what changed). Outdated: `fastui update` as transient
-  unit `fastui-update-run` (`systemd-run --user --wait`) when the listener runs under systemd,
-  else as a child process. Success: the listener re-execs the new binary (same pid). Failure:
-  that commit is retried after 30 min, a newer one at once (`~/.local/state/fastui/update.failed`,
-  `<sha> <unix secs>`).
+- `fastui update`: reads the latest release's manifest, downloads the binary next to the installed
+  one, checks size + sha256, runs it (`--build-commit` must be the release's commit, which also
+  proves it loads on this system) and renames it into place. Anything wrong: the installed one
+  stays. Installs into the cargo root the running fastui lives in (`<root>/bin/fastui`), else
+  cargo's default root (CARGO_INSTALL_ROOT, CARGO_HOME, `~/.cargo`). Already up to date: says so,
+  exit 0. One at a time (`~/.cache/fastui/update.lock`; a second one waits, then usually finds
+  nothing to do). A running TUI keeps running the old binary, but notices the new build (its
+  binary's mtime, checked every 30 s, then `--build-commit`): a notice plus `new version installed:
+  restart` on the right of the status line. A newer release that isn't installed yet shows nothing.
+- `fastui update-listen`: the checker, run by the systemd user unit `fastui-update`. Check = the
+  latest release's commit vs the commit of the installed binary (`<root>/bin/fastui
+  --build-commit`); any difference updates, so a local dev build in the cargo root gets replaced.
+  When: at start (failed checks retry after 5 s, doubling up to 5 min, until one succeeds: boot
+  without DNS; later failures retry after 5 min), on every published release (GitHub webhook →
+  ntfy.sh topic `rutger505-fastui-e62425a0940f322f`, message `{{.action}} {{.release.tag_name}}`;
+  other actions ignored), on every (re)connect of that stream, and every 30 min as fallback.
+  Outdated: `fastui update` as transient unit `fastui-update-run` (`systemd-run --user --wait`)
+  when the listener runs under systemd, else as a child process. Success: the listener re-execs the
+  new binary (same pid). Failure: that commit is retried after 30 min, a newer one at once
+  (`~/.local/state/fastui/update.failed`, `<sha> <unix secs>`).
 - `fastui setup [--now]`: writes `~/.config/systemd/user/fastui-update.service` (ExecStart = the
-  installed fastui + `update-listen`, PATH with cargo's dir, CARGO_HOME/RUSTUP_HOME when set),
-  `daemon-reload`, `enable`; `--now` also (re)starts it. Safe to rerun (e.g. after moving the
-  cargo root).
-- `fastui update-status`: running, installed and latest commit, update state, listener state.
-- Logs: `journalctl --user -u fastui-update` (listener), `-u fastui-update-run` (build output),
-  and `fastui.log`.
+  installed fastui + `update-listen`, PATH with its dir, CARGO_HOME when set), `daemon-reload`,
+  `enable`; `--now` also (re)starts it. Safe to rerun (e.g. after moving the cargo root).
+- `fastui update-status`: running, installed and latest build, update state, listener state.
+- Logs: `journalctl --user -u fastui-update` (listener), `-u fastui-update-run` (update), and
+  `fastui.log`.
 
-Test overrides: `FASTUI_UPDATE_URL` (source repo, e.g. a local bare repo with `main`),
-`CARGO_INSTALL_ROOT`, `FASTUI_SETUP_NO_SYSTEMCTL=1` (setup only writes the unit; with
-`XDG_CONFIG_HOME` for the unit dir).
+Test overrides: `FASTUI_UPDATE_URL` (manifest URL, e.g. a local HTTP server), `CARGO_INSTALL_ROOT`,
+`FASTUI_SETUP_NO_SYSTEMCTL=1` (setup only writes the unit; with `XDG_CONFIG_HOME` for the unit dir).
 
 ## Paths
 
