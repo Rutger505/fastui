@@ -32,7 +32,6 @@ use crate::connect;
 use crate::controller::Controller;
 use crate::history::ShuffleStore;
 use crate::mpris;
-use fastify_core::logupload::LogUploadReason;
 use crate::paths::Paths;
 use crate::player::{Player, PlayerEvent, PlayerOptions, SinkKind};
 use crate::resume;
@@ -118,7 +117,6 @@ async fn run_async(paths: Paths, config: Config, opts: Options) -> Result<()> {
             Ok(r) => app.connect = Some(r),
             Err(e) => {
                 warn!("connect receiver failed to start: {e:#}");
-                crate::logupload::trigger_once(LogUploadReason::Connect, "connect receiver");
                 app.notify(format!("Spotify Connect: {e:#}"), true);
             }
         }

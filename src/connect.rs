@@ -51,7 +51,6 @@ fn spawn_requests(rx: Arc<ConnectReceiver>, deliver: impl Fn(IncomingRequest) ->
                     }
                 }
                 Err(e) => {
-                    crate::logupload::trigger_once(fastify_core::logupload::LogUploadReason::Connect, "connect requests");
                     return warn!("connect: request polling stopped: {e:#}");
                 }
             }

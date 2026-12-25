@@ -384,7 +384,12 @@ impl Engine {
 
     fn fail(&mut self, id: &str, e: anyhow::Error) {
         let kind = error_kind(&e);
-        error!("playback of {id} failed ({kind:?}): {e:#}");
+        // Unavailable (region, removed) is Spotify's answer, not a failure here: no warn-level line, so no log upload.
+        if kind == PlaybackErrorKind::Unavailable {
+            info!("playback of {id}: unavailable: {e:#}");
+        } else {
+            error!("playback of {id} failed ({kind:?}): {e:#}");
+        }
         self.stop_all();
         self.emit(PlayerEvent::Error { track_id: id.to_string(), message: format!("{e:#}"), kind });
     }

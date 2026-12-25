@@ -3,18 +3,19 @@
 //! this keeps the state, schedules and does the PUT.
 //!
 //! - Key: `~/.config/fastui-logs/env` ([`env_file`]), read at runtime. None → upload off.
-//! - State: `<state>/log_upload.json` ([`State`]): marker, recent automatic attempts, pending
-//!   reasons, crashed flag. Read and written around every step (`fastui upload-logs` can run next
-//!   to the TUI).
-//! - TUI: [`start`] spawns one worker task; [`trigger`]/[`trigger_once`]/[`upload_now`] talk to
-//!   it from anywhere (no-ops while it isn't running). Uploads run one at a time on that task.
-//! - Limits count automatic attempts, not only successes: an error loop while offline doesn't
-//!   retry every few seconds. A failed automatic upload stays pending and is retried with backoff;
-//!   the marker only moves on success.
+//! - State: `<state>/log_upload.json` ([`State`]): marker, recent successful automatic uploads,
+//!   last attempt, pending reasons, crashed flag. Read and written around every step (`fastui
+//!   upload-logs` can run next to the TUI).
+//! - TUI: [`start`] spawns one worker task; [`trigger`]/[`upload_now`] talk to it from anywhere
+//!   (no-ops while it isn't running). Uploads run one at a time on that task. [`WarnTrigger`]
+//!   triggers on every WARN/ERROR line that reaches the log file.
+//! - The min interval counts every automatic attempt (an error loop while offline doesn't retry
+//!   every few seconds), the daily cap only successes. A failed automatic upload stays pending and
+//!   is retried with backoff; the marker only moves on success.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -91,11 +92,6 @@ pub fn load_credentials(path: &Path) -> Result<Option<LogUploadCredentials>> {
     Ok(Some(LogUploadCredentials { access_key, secret_key, bucket }))
 }
 
-pub fn reason_from_key(key: &str) -> Option<LogUploadReason> {
-    use LogUploadReason::*;
-    [Crash, Playback, Connect, Jam, Manual].into_iter().find(|r| r.key() == key)
-}
-
 fn label(reasons: &[LogUploadReason]) -> String {
     let mut sorted = reasons.to_vec();
     sorted.sort();
@@ -114,9 +110,12 @@ pub struct State {
     pub version: u32,
     #[serde(default)]
     pub marker: Option<Marker>,
-    /// Epoch ms of recent automatic attempts.
+    /// Epoch ms of recent successful automatic uploads (daily cap).
     #[serde(default)]
     pub recent: Vec<i64>,
+    /// Epoch ms of the last automatic attempt, failed or not (min interval).
+    #[serde(default)]
+    pub last_attempt: Option<i64>,
     /// [`LogUploadReason::key`]s.
     #[serde(default)]
     pub pending: Vec<String>,
@@ -126,7 +125,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { version: VERSION, marker: None, recent: Vec::new(), pending: Vec::new(), crashed: false }
+        Self { version: VERSION, marker: None, recent: Vec::new(), last_attempt: None, pending: Vec::new(), crashed: false }
     }
 }
 
@@ -150,7 +149,7 @@ impl State {
     }
 
     pub fn pending(&self) -> Vec<LogUploadReason> {
-        self.pending.iter().filter_map(|k| reason_from_key(k)).collect()
+        self.pending.iter().filter_map(|k| LogUploadReason::from_key(k)).collect()
     }
 
     pub fn add_pending(&mut self, reason: LogUploadReason) {
@@ -164,7 +163,7 @@ impl State {
         if let Some(m) = marker {
             self.marker = Some(Marker { file: m.file, offset: m.offset });
         }
-        self.pending.retain(|k| reason_from_key(k).is_none_or(|r| !reasons.contains(&r)));
+        self.pending.retain(|k| LogUploadReason::from_key(k).is_none_or(|r| !reasons.contains(&r)));
     }
 
     /// `fastui.log` was renamed to `fastui.log.1`: the marker follows it. A marker on the old
@@ -330,7 +329,7 @@ impl Uploader {
         }
         if !manual {
             let mut state = State::load(&self.state_file);
-            state.recent = log_upload_record(state.recent, now);
+            state.last_attempt = Some(now);
             state.save(&self.state_file);
         }
         let from = if prepared.since_marker { "" } else { " (from the oldest kept line)" };
@@ -338,6 +337,11 @@ impl Uploader {
         let started = Instant::now();
         let signed = log_upload_sign(self.creds.clone(), prepared.key.clone(), prepared.body.clone(), now);
         (self.put)(signed, prepared.body).await.map_err(|e| anyhow!(e))?;
+        if !manual {
+            let mut state = State::load(&self.state_file);
+            state.recent = log_upload_record(state.recent, now);
+            state.save(&self.state_file);
+        }
         self.finish(reasons, prepared.marker);
         info!("log upload {what}: uploaded {} in {} ms", prepared.key, started.elapsed().as_millis());
         Ok(Some(prepared.key))
@@ -371,7 +375,6 @@ enum Cmd {
 
 struct Handle {
     tx: mpsc::UnboundedSender<Cmd>,
-    once: Mutex<HashSet<&'static str>>,
 }
 
 static HANDLE: OnceLock<Handle> = OnceLock::new();
@@ -387,11 +390,26 @@ pub fn trigger(reason: LogUploadReason, cause: &str) {
     }
 }
 
-/// [`trigger`] only for the first failure of `kind` in this run (a watcher failing in a loop).
-pub fn trigger_once(reason: LogUploadReason, kind: &'static str) {
-    let Some(h) = HANDLE.get() else { return };
-    if h.once.lock().unwrap_or_else(|p| p.into_inner()).insert(kind) {
-        let _ = h.tx.send(Cmd::Trigger(reason, kind.into()));
+/// tracing layer: every WARN/ERROR event that passes the global filter (= lands in the log file),
+/// except the uploader's own (else a failed upload causes the next one), triggers a
+/// [`LogUploadReason::Warn`] upload.
+pub struct WarnTrigger;
+
+impl WarnTrigger {
+    pub fn wants(level: tracing::Level, target: &str) -> bool {
+        level <= tracing::Level::WARN && target != module_path!()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnTrigger {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        use tracing_log::NormalizeEvent;
+        // Lines of the core and librespot come through the `log` bridge: their real target is in the normalized metadata.
+        let normalized = event.normalized_metadata();
+        let meta = normalized.as_ref().unwrap_or_else(|| event.metadata());
+        if Self::wants(*meta.level(), meta.target()) {
+            trigger(LogUploadReason::Warn, meta.target());
+        }
     }
 }
 
@@ -407,7 +425,7 @@ pub async fn upload_now() -> Result<String, String> {
 /// are uploaded soon.
 pub fn start(uploader: Uploader) {
     let (tx, rx) = mpsc::unbounded_channel();
-    if HANDLE.set(Handle { tx, once: Mutex::new(HashSet::new()) }).is_err() {
+    if HANDLE.set(Handle { tx }).is_err() {
         warn!("log upload: worker already running");
         return;
     }
@@ -451,6 +469,10 @@ impl Worker {
                     None => break,
                     Some(Cmd::Trigger(reason, cause)) => {
                         let mut state = State::load(&self.up.state_file);
+                        // Already waiting for this reason (a burst of warnings): nothing changes, no write or line per trigger.
+                        if self.due.is_some() && state.pending().contains(&reason) {
+                            continue;
+                        }
                         state.add_pending(reason);
                         state.save(&self.up.state_file);
                         self.schedule(&format!("{} ({cause})", reason.key()));
@@ -474,7 +496,7 @@ impl Worker {
         }
         let state = State::load(&self.up.state_file);
         let pending = state.pending();
-        let d = log_upload_delay(state.recent, pending, now_ms());
+        let d = log_upload_delay(state.recent, state.last_attempt, pending, now_ms());
         debug!("log upload {cause}: upload in {} s ({:?})", d.delay_ms / 1000, d.wait);
         self.due = Some(Instant::now() + Duration::from_millis(d.delay_ms.max(0) as u64));
     }
@@ -486,7 +508,7 @@ impl Worker {
         if reasons.is_empty() {
             return debug!("log upload: timer fired, nothing pending");
         }
-        let d = log_upload_delay(state.recent, reasons.clone(), now_ms());
+        let d = log_upload_delay(state.recent, state.last_attempt, reasons.clone(), now_ms());
         if d.wait != LogUploadWait::Debounce {
             return self.schedule(&format!("{}: still limited", label(&reasons)));
         }
@@ -554,24 +576,37 @@ mod tests {
         let p = dir.path().join("log_upload.json");
         assert_eq!(State::load(&p), State::default());
         let mut s = State::default();
-        s.add_pending(Playback);
-        s.add_pending(Connect);
-        s.add_pending(Playback);
+        s.add_pending(Warn);
+        s.add_pending(Crash);
+        s.add_pending(Warn);
         s.recent = vec![1, 2];
+        s.last_attempt = Some(3);
         s.crashed = true;
         s.save(&p);
         let loaded = State::load(&p);
         assert_eq!(loaded, s);
-        assert_eq!(loaded.pending(), vec![Playback, Connect]);
+        assert_eq!(loaded.pending(), vec![Warn, Crash]);
         let mut done = loaded;
-        done.finish(&[Playback, Manual], Some(LogMarker { file: "fastui.log".into(), offset: 9 }));
-        assert_eq!(done.pending(), vec![Connect]);
+        done.finish(&[Warn, Manual], Some(LogMarker { file: "fastui.log".into(), offset: 9 }));
+        assert_eq!(done.pending(), vec![Crash]);
         assert_eq!(done.marker, Some(Marker { file: "fastui.log".into(), offset: 9 }));
-        done.finish(&[Connect], None);
+        done.finish(&[Crash], None);
         assert!(done.pending.is_empty());
         assert_eq!(done.marker.unwrap().offset, 9);
         std::fs::write(&p, r#"{"version":99,"crashed":true}"#).unwrap();
         assert_eq!(State::load(&p), State::default());
+        // Reasons of an older build are dropped, not an error.
+        std::fs::write(&p, r#"{"version":1,"pending":["jam","warn"]}"#).unwrap();
+        assert_eq!(State::load(&p).pending(), vec![Warn]);
+    }
+
+    #[test]
+    fn warn_trigger_skips_info_and_own_lines() {
+        use tracing::Level;
+        assert!(WarnTrigger::wants(Level::WARN, "fastui::remote"));
+        assert!(WarnTrigger::wants(Level::ERROR, "librespot_core::session"));
+        assert!(!WarnTrigger::wants(Level::INFO, "fastui::remote"));
+        assert!(!WarnTrigger::wants(Level::WARN, "fastui::logupload"));
     }
 
     #[test]
@@ -582,7 +617,7 @@ mod tests {
         assert_eq!(retry_delay(40), RETRY_MAX);
     }
 
-    type Sent = Arc<Mutex<Vec<(String, String)>>>;
+    type Sent = Arc<std::sync::Mutex<Vec<(String, String)>>>;
 
     fn uploader(dir: &Path, fail: Option<&'static str>) -> (Uploader, Sent) {
         let sent: Sent = Arc::default();
@@ -605,10 +640,10 @@ mod tests {
         let (up, sent) = uploader(dir.path(), None);
         std::fs::write(dir.path().join("fastui.log"), "a\nb\n").unwrap();
         let mut s = State::default();
-        s.add_pending(Playback);
+        s.add_pending(Warn);
         s.save(&up.state_file);
-        let key = up.upload(&[Playback]).await.unwrap().unwrap();
-        assert!(key.starts_with("fastui/host/") && key.ends_with("-playback.log"), "{key}");
+        let key = up.upload(&[Warn]).await.unwrap().unwrap();
+        assert!(key.starts_with("fastui/host/") && key.ends_with("-warn.log"), "{key}");
         let state = State::load(&up.state_file);
         assert_eq!(state.marker, Some(Marker { file: "fastui.log".into(), offset: 4 }));
         assert!(state.pending.is_empty());
@@ -616,7 +651,7 @@ mod tests {
         assert!(sent.lock().unwrap()[0].0.starts_with("https://cdn.rutgerpronk.com/b/fastui/host/"));
         assert!(sent.lock().unwrap()[0].1.ends_with("a\nb\n"));
         // Nothing new: automatic skipped (no PUT, no attempt counted), manual still uploads.
-        assert_eq!(up.upload(&[Connect]).await.unwrap(), None);
+        assert_eq!(up.upload(&[Warn]).await.unwrap(), None);
         assert_eq!(sent.lock().unwrap().len(), 1);
         assert_eq!(State::load(&up.state_file).recent.len(), 1);
         let key = up.upload_manual().await.unwrap();
@@ -637,7 +672,8 @@ mod tests {
         let state = State::load(&up.state_file);
         assert_eq!(state.pending(), vec![Crash]);
         assert_eq!(state.marker.unwrap().offset, 0);
-        assert_eq!(state.recent.len(), 1, "attempts count toward the limits");
+        assert!(state.recent.is_empty(), "failed attempts don't count toward the daily cap");
+        assert!(state.last_attempt.is_some(), "but toward the min interval");
     }
 
     #[tokio::test]

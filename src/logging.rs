@@ -75,6 +75,7 @@ pub fn init(log_file: &Path, config_level: Option<&str>, stderr: bool) -> Result
         .with(filter_layer)
         .with(file_layer)
         .with(stderr_layer)
+        .with(crate::logupload::WarnTrigger)
         .try_init()
         .context("installing the tracing subscriber")?;
     if bad {
