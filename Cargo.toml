@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 # Fastify's core (session, login, key store, CDN fetch/decrypt, audio cache, library). Changes go
 # via the fastify repo, then bump this rev AND the librespot patches below together.
-fastify-core = { git = "https://github.com/Rutger505/fastify.git", rev = "6affe4f7908c4c54ae4b3d34d5d5cdc76c3d9cdd" }
+fastify-core = { git = "https://github.com/Rutger505/fastify.git", rev = "688bdd5e63323a124b99ba8b7bf591644b25a089" }
 librespot-oauth = { version = "0.8.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "signal", "process"] }
 symphonia = { version = "0.5", default-features = false, features = ["ogg", "vorbis"] }
@@ -46,8 +46,8 @@ tempfile = "3"
 # Same as fastify's rust/Cargo.toml: librespot-core/-audio 0.8.0 with FASTIFY PATCHes (desktop client id
 # login5/client-token, dealer fixes, cache size limit, audio Range export). Same rev as fastify-core above.
 [patch.crates-io]
-librespot-core = { git = "https://github.com/Rutger505/fastify.git", rev = "6affe4f7908c4c54ae4b3d34d5d5cdc76c3d9cdd" }
-librespot-audio = { git = "https://github.com/Rutger505/fastify.git", rev = "6affe4f7908c4c54ae4b3d34d5d5cdc76c3d9cdd" }
+librespot-core = { git = "https://github.com/Rutger505/fastify.git", rev = "688bdd5e63323a124b99ba8b7bf591644b25a089" }
+librespot-audio = { git = "https://github.com/Rutger505/fastify.git", rev = "688bdd5e63323a124b99ba8b7bf591644b25a089" }
 
 [profile.release]
 opt-level = 3
