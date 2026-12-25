@@ -303,20 +303,20 @@ the state, schedules and does the PUT (`src/logupload.rs`), in a background task
 
 - **Where**: private bucket `fastui-logs` on `https://cdn.rutgerpronk.com` (SeaweedFS S3),
   path `fastui/<hostname>/<YYYY-MM-DD>/<HHMMSS>-<reasons>.log` (UTC; several reasons joined by
-  `_`, e.g. `crash_playback`).
+  `_`, e.g. `crash_warn`).
 - **Content**: header (fastui version + commit, host + OS + kernel, effective log filter,
   reasons, UTC time, whether the log starts at the last upload), then only the `fastui.log.1` +
   `fastui.log` lines after the marker (file + byte offset where the last successful upload
   ended; follows the file when it's rotated at startup). No marker → from the oldest line.
   Newest ~1 MB at most; a line still being written waits for the next upload.
 - **Triggers**: `crash` (panic: flag in `log_upload.json`, uploaded on the next TUI start),
-  `playback` (player error other than an unavailable track), `connect` (session connect, Connect
-  receiver/request polling or cluster watch failing: first failure per run; failed remote
-  command or transfer), `jam` (Jam watch or read failing: first failure per run; leaving failed),
+  `warn` (every WARN/ERROR line that reaches `fastui.log`, fastui's, the core's and librespot's;
+  not the uploader's own, else a failed upload causes the next one; an unavailable track is INFO),
   `manual` (`gl` in the TUI, `fastui upload-logs`). Automatic uploads only run while the TUI runs.
 - **Limits** (automatic only; manual has none): triggers within 5 s become one upload, then min
-  5 min between attempts (crash excepted), max 12 attempts per rolling 24 h; still limited when
-  the timer fires → it waits again. Nothing new since the marker → skipped. Pending reasons
+  5 min between attempts, failed ones too (crash excepted), max 12 successful uploads per rolling
+  24 h (failed attempts don't count: offline, librespot's warnings would use up the day); still
+  limited when the timer fires → it waits again. Nothing new since the marker → skipped. Pending reasons
   survive a restart and are retried at the next TUI start.
 - **Failure**: marker and pending reasons stay; retried after 1 min, doubling up to 30 min, 6
   times (the limits still apply), then at the next trigger. A manual upload takes pending reasons

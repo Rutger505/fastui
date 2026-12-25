@@ -9,7 +9,6 @@ use crossterm::event::{KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui_image::protocol::Protocol;
 use tokio::sync::{Semaphore, mpsc};
-use fastify_core::logupload::LogUploadReason;
 use tracing::{debug, info, warn};
 
 use super::edit::{self, Edit, Editor, Removal, Toggle};
@@ -25,7 +24,6 @@ use crate::models::{Album, Artist, ContextInfo, ContextRef, Lyrics, Playlist, Tr
 use crate::mpris;
 use crate::player::{PlayState, PlayerEvent, Status};
 use crate::queue::Repeat;
-use crate::rules::PlaybackErrorKind;
 use crate::remote::{self, Commander, LocalPlay, Pick, Remote, RemoteMsg, Target};
 use crate::resume::{self, SavedQueue};
 use crate::state;
@@ -638,7 +636,6 @@ impl App {
                     }
                     Err(e) => {
                         warn!("connect failed: {e}");
-                        logupload::trigger_once(LogUploadReason::Connect, "session");
                         self.notify(format!("offline: {e}"), true);
                         self.connect_error = Some(e);
                     }
@@ -790,10 +787,7 @@ impl App {
             self.status = ctl.player().status().borrow().clone();
             self.status_at = Instant::now();
         }
-        if let PlayerEvent::Error { track_id, message, kind } = ev {
-            if *kind != PlaybackErrorKind::Unavailable {
-                logupload::trigger(LogUploadReason::Playback, "player error");
-            }
+        if let PlayerEvent::Error { track_id, message, .. } = ev {
             self.notify(format!("can't play {track_id}: {message}"), true);
         }
         if !matches!(ev, PlayerEvent::Playing { .. }) || self.top().kind == PageKind::Tab(Tab::Queue) {
@@ -1795,7 +1789,6 @@ impl App {
             }
             RemoteMsg::CmdDone { label, to, result } => {
                 if let Err(e) = &result {
-                    logupload::trigger(LogUploadReason::Connect, "remote command failed");
                     self.notify(format!("{label} on {to}: {e}"), true);
                 }
                 self.remote.command_done(result, &label);
@@ -1803,7 +1796,6 @@ impl App {
             }
             RemoteMsg::Transferred { id, result } => {
                 if let Some(e) = self.remote.transfer_answered(id, result, self.local_play()) {
-                    logupload::trigger(LogUploadReason::Connect, "transfer failed");
                     self.transfer_failed(e);
                 }
                 self.refresh_queue_page();
@@ -1838,7 +1830,6 @@ impl App {
                     Err(e) => {
                         self.jam_read_failed = true;
                         warn!("reading the Jam ({cause}) failed: {e}");
-                        logupload::trigger_once(LogUploadReason::Jam, "jam read");
                     }
                 }
                 if let Some(cause) = self.jam_reread.take() {
@@ -1862,7 +1853,6 @@ impl App {
             }
             RemoteMsg::Left { result: Err(e) } => {
                 warn!("leaving the Jam failed: {e}");
-                logupload::trigger(LogUploadReason::Jam, "leaving the Jam failed");
                 self.notify(format!("leaving the Jam failed: {e}"), true);
             }
         }
