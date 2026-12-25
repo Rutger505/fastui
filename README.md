@@ -141,7 +141,7 @@ Indicator: the bar title says `⇄ on <device>` / `⇄ on Jam · <host> on <devi
 
 ## Updates
 
-Every push to `main` that touches more than docs is a release: `.github/workflows/release.yml` tests
+Every push to `main` that changes the source (`src/`, `build.rs`, `Cargo.*`) is a release: `.github/workflows/release.yml` tests
 and builds it and publishes GitHub release `v<n>` (n = first-parent commits on main) with the
 binary `fastui` (x86_64, glibc >= 2.39) and the manifest `update.json` (`version`, `commit`,
 `url`, `sha256`, `size`). A red build publishes nothing; a newer push cancels a running build.
