@@ -44,7 +44,7 @@ const PASS_ENV: [&str; 9] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     UpToDate,
-    /// Installed and verified: re-exec.
+    /// The installed binary is another build than this process: re-exec.
     Updated,
     UpdateFailed,
     /// Outdated, but this commit failed less than FAILED_BACKOFF ago.
@@ -143,6 +143,9 @@ async fn check(target: &Target, paths: &Paths, url: &str) -> (Outcome, Option<Du
         }
     };
     if installed.as_deref() == Some(latest.commit.as_str()) {
+        if target.from_exe && COMMIT != latest.commit {
+            return (Outcome::Updated, None, format!("{} was installed by hand", latest.label()));
+        }
         return (Outcome::UpToDate, None, format!("fastui up to date ({})", latest.label()));
     }
     let from = installed.as_deref().map_or("unknown", short).to_string();

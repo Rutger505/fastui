@@ -76,7 +76,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 
 ## Rules
 
-- **Merge to main**: no PRs, never commit on `main` itself: branch in a worktree `../fastui-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push` with subject `Merge <branch>: <what changed, for users>`. Every push to main (except docs-only) is released by CI and auto-updates Rutger's laptop (`update-listen`): merge only checked builds, then check that the release run is green.
+- **Merge to main**: no PRs, never commit on `main` itself: branch in a worktree `../fastui-<name>`, commit there, then in the main checkout `git pull --ff-only && git merge --no-ff <branch> && git push` with subject `Merge <branch>: <what changed, for users>`. Every push to main that changes `src/`, `build.rs` or `Cargo.*` is released by CI and auto-updates Rutger's laptop (`update-listen`): merge only checked builds, then check that the release run is green.
 - **License GPL-3.0** (LICENSE), like Fastify.
 - **Never the Web API** (api.spotify.com): always 429s for the desktop client id. Everything goes through the core (spclient, pathfinder, extended metadata).
 - **Core changes** go to Rutger505/fastify (`rust/core`, its own rules), never patched here. Then bump the `rev` of `fastify-core` and the `[patch.crates-io]` `librespot-core` + `librespot-audio` in Cargo.toml to the new fastify commit, `cargo update -p fastify-core -p librespot-core -p librespot-audio`, check `vergen` stays 9.0.6.

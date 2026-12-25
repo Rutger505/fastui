@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", LICENSE]
+    paths: [src/**, build.rs, Cargo.toml, Cargo.lock]
   workflow_dispatch:
 
 concurrency:
