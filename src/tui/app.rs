@@ -276,7 +276,7 @@ impl App {
             mosaic_fetches: Arc::new(Semaphore::new(MOSAIC_FETCHES)),
             username,
             connect_error: None,
-            remote: Remote::from_env(),
+            remote: remote::from_env(),
             commander: None,
             picker: None,
             editor: None,
@@ -1634,30 +1634,30 @@ impl App {
     }
 
     fn control_remote(&mut self, c: Control, source: &'static str) {
-        use remote::Action as A;
+        use remote::RemoteAction as A;
         let a = match c {
             Control::PlayPause => A::PlayPause,
             Control::Next => A::Next,
             Control::Previous => A::Previous,
-            Control::SeekBy(d) => A::SeekBy(d),
-            Control::Shuffle => A::Shuffle,
-            Control::Repeat => A::Repeat,
-            Control::VolumeBy(d) => A::VolumeBy(d as i32),
-            Control::Queue(t) => A::Queue(t),
+            Control::SeekBy(ms) => A::SeekBy { ms },
+            Control::Shuffle => A::ToggleShuffle,
+            Control::Repeat => A::CycleRepeat,
+            Control::VolumeBy(d) => A::VolumeBy { percent: d as i32 },
+            Control::Queue(track) => A::Queue { track },
             Control::Play { info, tracks, start } => {
                 let user = self.sp.cached_username();
-                A::Play { context_uri: info.and_then(|i| i.context.uri(user.as_deref())), tracks, start }
+                A::Play { context_uri: info.and_then(|i| i.context.uri(user.as_deref())), tracks, start: start.map(|i| i as u32), shuffle: None }
             }
-            Control::PlayItem(TrackRole::Current) => A::SeekBy(i64::MIN / 2),
-            Control::PlayItem(TrackRole::RemoteNext(i)) => A::SkipTo(i),
-            Control::RemoveItem(TrackRole::RemoteNext(i)) => A::Remove(i),
+            Control::PlayItem(TrackRole::Current) => A::SeekTo { position_ms: 0 },
+            Control::PlayItem(TrackRole::RemoteNext(i)) => A::SkipTo { index: i as u32 },
+            Control::RemoveItem(TrackRole::RemoteNext(i)) => A::Remove { index: i as u32 },
             Control::PlayItem(role) | Control::RemoveItem(role) => {
                 debug!("{role:?} isn't a remote queue row (the page changed), ignored");
                 self.notify("the queue changed meanwhile, try again".into(), false);
                 return;
             }
         };
-        let quiet = matches!(a, A::PlayPause | A::Next | A::Previous | A::SeekBy(_) | A::SkipTo(_));
+        let quiet = matches!(a, A::PlayPause | A::Next | A::Previous | A::SeekBy { .. } | A::SeekTo { .. } | A::SkipTo { .. });
         match self.remote.command(a, remote::now_ms()) {
             Ok(out) => {
                 if !quiet {
@@ -1987,8 +1987,12 @@ impl App {
                 info!("keys control {on} (picked)");
                 self.notify(format!("keys control {on}"), false);
             }
+            Ok(Pick::Idle) => {
+                info!("nothing is playing: no playback to move");
+                self.notify("nothing is playing: no playback to move".into(), true);
+            }
             Err(e) => {
-                info!("transfer to {} refused: {e}", to.map_or_else(|| "this fastui".into(), |id| self.remote.device_name(id)));
+                info!("transfer to {} refused: {e}", to.map_or_else(|| remote::HERE.into(), |id| self.remote.device_name(id)));
                 self.notify(e, true);
             }
         }

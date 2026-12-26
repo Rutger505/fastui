@@ -7,7 +7,7 @@ Vim-style Spotify TUI (Rust, Linux) on Fastify's core (`fastify-core`, git dep).
 ```bash
 cargo clippy -q --all-targets --message-format=short --color=never   # must be clean
 cargo test -q                       # unit tests only (no tests/ dir), no network/account needed
-cargo test -q remote::              # one module or name substring
+cargo test -q connect::              # one module or name substring
 cargo build -q --message-format=short --color=never
 FASTUI_NULL_SINK=1 FASTUI_DATA_DIR=… ./target/debug/fastui   # TUI without a sound card
 ./target/debug/fastui play <uri|open.spotify.com link> --null-sink --seconds 5   # headless
@@ -29,7 +29,7 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 - `src/state.rs`: app-written settings `<state>/state.json` (`AppState`, debounced `VolumeSaver`), never `config.toml`.
 - `src/resume.rs`: last queue `queue.json` (`SavedQueue`, `VERSION`, `Saver`), restored paused on startup.
 - `src/connect.rs`: fastui as Connect receiver. `Receiver::execute` matches `ConnectRequest` → `Controller`; `local_player(Inputs)` builds the published `LocalPlayer`; `Intent` stands in for async player status. Request loop/publish/activate rules: core `playback::{receiver, rules}`.
-- `src/remote.rs`: controlling other devices/Jams. Pure `Remote` (`Target`, `on_state`, `command(Action) -> Outgoing`, `transfer`/`Switch`, Jam state; unit tests) + glue (`spawn_watch`, `spawn_jam_watch`, `Commander`, `jam_*`, `RemoteMsg`).
+- `src/remote.rs`: glue for controlling other devices/Jams (`spawn_watch`, `spawn_jam_watch`, `Commander`, `jam_*`, `RemoteMsg`). The model `Remote` (`Target`, `on_state`, `command(RemoteAction) -> Outgoing`, `transfer`, Jam state) + its unit tests: core `playback::{remote, remote_control}`, shared with Fastify.
 - `src/mpris.rs`: MPRIS server (`mpris-server`). Pure part (`Command` → `controls()` → `Control`, `State` → `metadata`/`changes`/`seeked`; unit tests) + `start()` → `Link` (snapshot for getters, emits signals) and `Imp` (zbus interfaces).
 - `src/tui/mod.rs`: startup order + `select!` event loop; TestBackend tests (`test_app`, `screen`, `Commander::capture()`).
 - `src/tui/app.rs` `App`: all TUI state. `Msg` (background results), `on_key` → `act(Action)`, `Control` + `control()` (local vs remote), `ensure(DataKey)` + `cached()`/`fetch()` (file end), picker, `apply_remote`, `on_connect_request`.
@@ -59,14 +59,14 @@ FASTUI_STDERR_LOG=1 ./target/debug/fastui recent              # headless, logs o
 
 ## Recipes
 
-- **Keybind/action**: row in `actions!` (keys.rs), inside its category block (help overlay heading) → arm in `App::act` (exhaustive match; overlays have own `help_key`/`picker_key`) → README "TUI" key list. Help overlay and `[keys]` names follow automatically. Playback action: also a `Control` variant, handled in `control_local` AND `control_remote` (+ `remote::Action` + `Remote::command`); MPRIS equivalent → `mpris::Command` + `controls()` arm. Test: TestBackend test in `tui/mod.rs` (`app.on_key(key('x'))`, assert on `screen(&t)`); `defaults_have_no_conflicts_or_shadowing` catches clashes.
+- **Keybind/action**: row in `actions!` (keys.rs), inside its category block (help overlay heading) → arm in `App::act` (exhaustive match; overlays have own `help_key`/`picker_key`) → README "TUI" key list. Help overlay and `[keys]` names follow automatically. Playback action: also a `Control` variant, handled in `control_local` AND `control_remote` (+ `RemoteAction` + `Remote::command` in the core); MPRIS equivalent → `mpris::Command` + `controls()` arm. Test: TestBackend test in `tui/mod.rs` (`app.on_key(key('x'))`, assert on `screen(&t)`); `defaults_have_no_conflicts_or_shadowing` catches clashes.
 - **Tab / list from Spotify**: core call in `Spotify::x` + `cached_x` (new snapshot key) → `DataKey` (+ `label`) + `Data` variant → `cached()`/`fetch()` arms in app.rs → `pages::build` arm → `Tab` (+ `ALL`, `title`, `data_key`) → `TabX` action + `act` arm → README "TUI". Row look: `ui::draw_list`/`draw_track_row`. Test: `pages.rs` unit test on `build`, TestBackend screen test.
 - **Pane / overlay**: layout in `ui::draw` (push onto `app.panes`, else Ctrl+hjkl can't reach it), `Pane` variant, state on `App`, key mode in `on_key` like `picker`. Test: extend `layout_and_focus_moves`.
 - **Config key**: field + doc comment in `Config`/`ConnectConfig` + its `Default` → use in `tui::run_async` (TUI) or `main.rs` `run_cmd` (headless) → README "Config" toml block. Test in `config.rs` (`partial_file_keeps_defaults` style).
 - **Core API use / rev bump**: needed core change → Rutger505/fastify first (its rules), merged → bump rev (Rules) → adapt call sites (`spotify.rs` for library, `remote.rs` for Connect commands/Jam, `player/` for streams) → new core record in a snapshot gets a `models.rs` type + `From`.
-- **Queue/playback behaviour** (order, shuffle, repeat, autoplay, previous): rules live in core `playback::{queue, rules}` → fastify + rev bump. fastui side: `Controller` (local keys), `connect.rs` (requests from other devices), `remote.rs` (commands to other devices).
+- **Queue/playback behaviour** (order, shuffle, repeat, autoplay, previous): rules live in core `playback::{queue, rules}` → fastify + rev bump. fastui side: `Controller` (local keys), `connect.rs` (requests from other devices), core `playback::remote` (commands to other devices).
 - **Connect receiver**: request → `Receiver::execute` arm; published state → `local_player`; publish/activate timing → core `receiver`. Test: `connect.rs` tests (`inputs()` helper), e2e per Testing.
-- **Remote control**: decisions in pure `Remote` (no I/O), wiring in `App::control_remote`/`apply_remote`, new core call → glue fn in remote.rs that sends a `RemoteMsg`. Tests: `remote.rs` unit tests; key → command via TestBackend + `Commander::capture()`.
+- **Remote control**: decisions in the core's pure `Remote` (→ fastify + rev bump), wiring in `App::control_remote`/`apply_remote`, new core call → glue fn in remote.rs that sends a `RemoteMsg`. Tests: core `playback::remote` unit tests; key → command via TestBackend + `Commander::capture()`.
 - **Library write** (playlists, saved albums, followed artists): `Spotify` wrapper (`info!` the write) → `Edit` variant (+ `done`/`what`/`confirm`/`refresh`) + `run` arm in `edit.rs` → `App::request(edit)` from the action. Tests: assert on `Editor::capture()` jobs, feed `Msg::Edited` back.
 - **Log upload trigger**: a failure worth logs is a `warn!`/`error!` line, `WarnTrigger` uploads it; routine stays `info!`/`debug!` (an expected outcome at WARN costs an upload). Limits/debounce are the core's, never re-implement them here.
 - **Logging**: `tracing` macros at the levels in Rules; default filter in `logging.rs`; playback logs carry the `source` passed to `Controller`.
