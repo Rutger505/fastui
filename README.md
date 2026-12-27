@@ -275,9 +275,8 @@ unlists it. Controlling other devices: "Remote control" above.
   `fastui play`.
 - **Resume** (`src/resume.rs`): `queue.json` load/save; restored before Connect starts, paused
   (Connect never activates for it, a load error stops on the track instead of skipping on).
-- **Remote** (`src/remote.rs`): Connect cluster + Jam state, control target, optimistic
-  commands (pure, unit-tested) and the long-poll/command glue over the core's
-  `connect_watch`/`connect_command`/`jam_*`.
+- **Remote** (`src/remote.rs`): long-poll/command glue around the core's shared model
+  (`playback::remote`: Connect cluster + Jam state, control target, optimistic commands).
 - **Connect** (`src/connect.rs`): Spotify Connect receiver on top of the controller (above).
 - **MPRIS** (`src/mpris.rs`): `mpris-server` (zbus) on the session bus; calls become the same
   playback controls as keys, state is synced from the bar every event-loop turn.
