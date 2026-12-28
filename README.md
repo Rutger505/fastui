@@ -1,5 +1,8 @@
 # fastui
 
+> **Moved**: fastui is now the terminal app of [Fastify](https://github.com/Rutger505/fastify) (`tui/`, command `fastify`).
+> Release v50 here is that program: installed copies switch over by themselves. This repo is archived.
+
 Fast, vim-style Spotify TUI for Linux (built for Arch/Hyprland, Ghostty, PipeWire). It plays
 locally through the Rust core of [Fastify](https://github.com/Rutger505/fastify) (librespot
 session, CDN fetch/decrypt, audio cache), cache-first, so the library shows up instantly and
